@@ -70,6 +70,7 @@ case "${1:-status}" in
     fi
     ;;
   install-autostart)
+    "$0" stop >/dev/null 2>&1 || true
     mkdir -p "$(dirname "$PLIST")" "$(dirname "$LOGFILE")"
     cat > "$PLIST" <<P
 <?xml version="1.0" encoding="UTF-8"?>

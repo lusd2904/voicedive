@@ -898,7 +898,10 @@ import DiveCore
             }
             guard !Task.isCancelled else { return false }
             guard let c = d else {
-                if depth == 0 { return await respond(goal, history, spare, depth) }
+                if depth == 0 {
+                    reply = L("正在生成回答…", "Thinking…")
+                    return await respond(goal, history, spare, depth)
+                }
                 finish(L("没问到结果：\(brain.problem)", "No answer: \(brain.problem)")); return false
             }
             d = nil

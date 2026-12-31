@@ -165,11 +165,12 @@ def run_process_abortable(
     def read_stderr() -> None:
         assert proc.stderr is not None
         buf = ""
+        low_markers = tuple(m.lower() for m in abort_stderr_markers)
         for line in proc.stderr:
             stderr_chunks.append(line)
-            if abort_stderr_markers:
-                buf += line
-                for marker in abort_stderr_markers:
+            if low_markers:
+                buf += line.lower()
+                for marker in low_markers:
                     if marker in buf:
                         aborted["reason"] = marker
                         try:
