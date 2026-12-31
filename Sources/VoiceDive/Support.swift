@@ -83,8 +83,11 @@ final class Hotkey: @unchecked Sendable {
     static var currentMode: HotkeyMode {
         HotkeyMode(rawValue: UserDefaults.standard.string(forKey: "hotkeyMode") ?? "") ?? .qSpace
     }
+    /// Optional diagnostic observer used by the Settings UI to show live modifier key presses.
+    nonisolated(unsafe) static var onModifierDiagnostic: ((String) -> Void)?
     private var chord = Chord(), kept: [CGEvent] = [], qCode: Int64 = -1   // only touched on the thread
     private var pttDown = false, pttDirty = false
+    private var pttDownAt = 0.0
     private var tap: CFMachPort?, timer: CFRunLoopTimer?
     private let fire: () -> Void
     private let onPTT: ((Bool, Bool) -> Void)?   // (pressed, cancelledByOtherKey)
@@ -131,6 +134,24 @@ final class Hotkey: @unchecked Sendable {
         let mode = Self.currentMode
         let code = e.getIntegerValueField(.keyboardEventKeycode)
 
+        if type == .flagsChanged, let diag = Self.onModifierDiagnostic {
+            let raw = e.flags.rawValue
+            let name: String = switch Int(code) {
+            case kVK_RightOption: L("右 ⌥ Option", "Right ⌥ Option")
+            case kVK_Option: L("左 ⌥ Option", "Left ⌥ Option")
+            case kVK_RightCommand: L("右 ⌘ Command", "Right ⌘ Command")
+            case kVK_Command: L("左 ⌘ Command", "Left ⌘ Command")
+            case kVK_Function: "Fn / 🌐"
+            case kVK_Shift: L("左 ⇧ Shift", "Left ⇧ Shift")
+            case kVK_RightShift: L("右 ⇧ Shift", "Right ⇧ Shift")
+            case kVK_Control, kVK_RightControl: "⌃ Control"
+            default: "keyCode \(code)"
+            }
+            let down = (raw & (0x08 | 0x10 | 0x20 | 0x40)) != 0 || !e.flags.intersection([.maskAlternate, .maskCommand, .maskSecondaryFn, .maskShift, .maskControl]).isEmpty
+            let msg = "\(name) (code \(code)) \(down ? L("按下", "DOWN") : L("松开", "UP"))"
+            DispatchQueue.main.async { diag(msg) }
+        }
+
         if mode != .qSpace, !kept.isEmpty { follow(Chord.Verdict(release: true), proxy); chord = Chord() }
 
         switch mode {
@@ -159,25 +180,63 @@ final class Hotkey: @unchecked Sendable {
             if mods == [.maskCommand, .maskShift] { DispatchQueue.main.async(execute: fire); return false }
             return true
 
-        case .pttRightOption, .pttRightCommand:
-            let targetCode = Int64(mode == .pttRightOption ? kVK_RightOption : kVK_RightCommand)
-            let targetFlag: CGEventFlags = mode == .pttRightOption ? .maskAlternate : .maskCommand
+        case .pttRightOption, .pttAnyOption, .pttRightCommand, .pttFn:
             if type == .keyDown, pttDown {
-                // User pressed a shortcut combo (e.g. Right Cmd + C); abort push-to-talk cleanly.
+                // User pressed a combo shortcut (e.g. Option+Space / Right Cmd+C); abort push-to-talk cleanly.
                 if !pttDirty {
+                    pttDirty = true
+                    Log.note("ptt cancelled by key \(code)")
+                    if let cb = onPTT { DispatchQueue.main.async { cb(false, true) } }
+                }
+                return true
+            }
+            guard type == .flagsChanged else { return true }
+            // Check exact device-dependent modifier masks as well as keycodes so both built-in and external keyboards work reliably.
+            let raw = e.flags.rawValue
+            let pressed: Bool
+            switch mode {
+            case .pttRightOption:
+                guard code == Int64(kVK_RightOption) || pttDown else { return true }
+                let rightAltMask = (raw & 0x00000040) != 0   // NX_DEVICERALTKEYMASK
+                let leftAltMask = (raw & 0x00000020) != 0    // NX_DEVICELALTKEYMASK
+                pressed = rightAltMask || (code == Int64(kVK_RightOption) && e.flags.contains(.maskAlternate) && !leftAltMask)
+            case .pttAnyOption:
+                guard code == Int64(kVK_RightOption) || code == Int64(kVK_Option) || pttDown else { return true }
+                pressed = e.flags.contains(.maskAlternate)
+            case .pttRightCommand:
+                guard code == Int64(kVK_RightCommand) || pttDown else { return true }
+                let rightCmdMask = (raw & 0x00000010) != 0   // NX_DEVICERCMDKEYMASK
+                let leftCmdMask = (raw & 0x00000008) != 0    // NX_DEVICELCMDKEYMASK
+                pressed = rightCmdMask || (code == Int64(kVK_RightCommand) && e.flags.contains(.maskCommand) && !leftCmdMask)
+            case .pttFn:
+                guard code == Int64(kVK_Function) || pttDown else { return true }
+                pressed = e.flags.contains(.maskSecondaryFn)
+            default:
+                return true
+            }
+            // Abort if user adds another modifier while holding PTT.
+            let extraMods: CGEventFlags = switch mode {
+            case .pttRightOption, .pttAnyOption: [.maskCommand, .maskControl, .maskShift]
+            case .pttRightCommand: [.maskAlternate, .maskControl, .maskShift]
+            case .pttFn: [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+            default: []
+            }
+            if pressed, !e.flags.isDisjoint(with: extraMods) {
+                if pttDown, !pttDirty {
                     pttDirty = true
                     if let cb = onPTT { DispatchQueue.main.async { cb(false, true) } }
                 }
                 return true
             }
-            guard type == .flagsChanged, code == targetCode else { return true }
-            let pressed = e.flags.contains(targetFlag)
             if pressed, !pttDown {
-                pttDown = true; pttDirty = false
+                pttDown = true; pttDirty = false; pttDownAt = CACurrentMediaTime()
+                Log.note("ptt down (\(mode.rawValue), code \(code))")
                 if let cb = onPTT { DispatchQueue.main.async { cb(true, false) } }
             } else if !pressed, pttDown {
                 let dirty = pttDirty
+                let heldMs = Int((CACurrentMediaTime() - pttDownAt) * 1000)
                 pttDown = false; pttDirty = false
+                Log.note("ptt up (\(mode.rawValue), held \(heldMs) ms, dirty=\(dirty))")
                 if !dirty, let cb = onPTT { DispatchQueue.main.async { cb(false, false) } }
             }
             return true

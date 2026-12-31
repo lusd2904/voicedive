@@ -76,6 +76,11 @@ final class Ear: @unchecked Sendable {
     var loud: Float { lock.withLock { running && !muted ? _loud : 0 } }
     /// Loudest input since the last utterance and the noise floor, for the log.
     var level: (peak: Float, floor: Float) { lock.withLock { (peak, floor) } }
+    /// Forces the on-device speech recognizer to flush any buffered audio immediately (used on Push-to-Talk release).
+    func flushNow() {
+        let a = analyzer
+        Task { try? await a?.finalize(through: nil) }
+    }
     /// Forget the current utterance; later results for the same audio are ignored.
     func consume() {
         lock.withLock { finals = ""; volatile = ""; cutoff = samples / rate; changedAt = CACurrentMediaTime(); peak = 0 }

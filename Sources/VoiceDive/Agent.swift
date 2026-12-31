@@ -77,7 +77,9 @@ import DiveCore
 
     func toggle() { mode == .off ? begin() : end() }
 
-    /// Push-to-talk handler: hold key to speak (suppresses premature endpointer cutoffs), release to commit immediately.
+    /// Push-to-talk handler:
+    /// - First press warms up the microphone & speech engine and keeps the session ready (muted between holds).
+    /// - Subsequent holds unmute in 0 ms, record without premature cutoffs, flush final syllables on release, commit immediately, and return to muted standby.
     func handlePushToTalk(pressed: Bool, cancelled: Bool) {
         pttReleaseTask?.cancel(); pttReleaseTask = nil
         if pressed {
@@ -85,32 +87,63 @@ import DiveCore
             pushToTalkActive = true
             if mode == .off {
                 begin(quietStart: true)
+            } else if mode == .starting {
+                reply = L("麦克风启动中，请稍候…", "Starting microphone…")
             } else {
                 if muted { muted = false }
                 ear.consume()
-                heard = ""; reply = L("松开即发送…", "Release to send…")
+                carry = ""; committed = nil; ahead?.work.cancel(); ahead = nil; aheadDone = nil; aheadTalk?.talk.cancel(); aheadTalk = nil
+                heard = ""; reply = L("正在听，说完松开…", "Listening, release to send…")
             }
             return
         }
+
         pushToTalkActive = false
         if cancelled {
             ear.consume(); heard = ""
-            if mode == .listening { reply = L("说吧，我在听", "Go ahead, I’m listening") }
+            if mode == .listening {
+                muted = true
+                reply = L("待命中，按住 \(Hotkey.currentMode.badge) 说话", "Standby — hold \(Hotkey.currentMode.badge) to talk")
+            }
             return
         }
+
         guard mode != .off else { return }
-        // Brief 120ms grace window so the final syllable finishes streaming out of SpeechTranscriber, then commit immediately.
+        if mode == .starting {
+            reply = L("正在启动麦克风，就绪后再按住说话…", "Warming up microphone, hold again once ready…")
+            return
+        }
+
+        // Flush buffered tail audio immediately and wait up to 480ms for SpeechTranscriber to emit final text.
+        ear.flushNow()
+        reply = L("正在识别…", "Finishing recognition…")
         pttReleaseTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
+            let deadline = CACurrentMediaTime() + 0.48
+            var bestText = ""
+            var lastChange = CACurrentMediaTime()
+            while !Task.isCancelled, let self, !self.pushToTalkActive {
+                let h = self.ear.heard
+                let current = self.carry + self.tidy(h.text)
+                if current != bestText {
+                    bestText = current
+                    lastChange = CACurrentMediaTime()
+                }
+                let hasText = !Reflex.normalize(bestText).isEmpty
+                // Commit early once text is finalized or stable for 140ms after flush.
+                if hasText && (h.settled || CACurrentMediaTime() - lastChange >= 0.14) { break }
+                if CACurrentMediaTime() >= deadline { break }
+                try? await Task.sleep(for: .milliseconds(30))
+            }
             guard !Task.isCancelled, let self, !self.pushToTalkActive else { return }
-            let raw = self.ear.heard.text
-            let cleaned = self.tidy(raw)
-            let text = self.carry + cleaned
-            guard !Reflex.normalize(text).isEmpty else {
-                if self.mode == .listening { self.reply = L("没听清，按住再说一遍", "Didn’t catch that, hold and try again") }
+            // Mute between push-to-talk holds so ambient speech never triggers accidentally, while keeping mic hot for 0ms next hold.
+            if Hotkey.currentMode.isPushToTalk { self.muted = true }
+            guard !Reflex.normalize(bestText).isEmpty else {
+                if self.mode == .listening {
+                    self.reply = L("没听清，按住 \(Hotkey.currentMode.badge) 再说一遍", "Didn’t catch that — hold \(Hotkey.currentMode.badge) and try again")
+                }
                 return
             }
-            self.commit(text, 0.12, 0.12, "ptt")
+            self.commit(bestText, 0.12, 0.12, "ptt")
         }
     }
 
@@ -137,8 +170,17 @@ import DiveCore
             if Task.isCancelled { ear.stop(); eyes.stop(); return }
             mode = .listening
             if ok {
-                if quietStart { reply = L("松开即发送…", "Release to send…") }
-                else { reply = L("说吧，我在听", "Go ahead, I’m listening"); mouth.say(L("我在", "I’m here")) }
+                if quietStart {
+                    if pushToTalkActive {
+                        muted = false
+                        reply = L("正在听，说完松开…", "Listening, release to send…")
+                    } else {
+                        muted = true
+                        reply = L("已就绪，按住 \(Hotkey.currentMode.badge) 开始说话", "Ready — hold \(Hotkey.currentMode.badge) to talk")
+                    }
+                } else {
+                    reply = L("说吧，我在听", "Go ahead, I’m listening"); mouth.say(L("我在", "I’m here"))
+                }
             }
             let t = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.poll() } }
             RunLoop.main.add(t, forMode: .common); tick = t

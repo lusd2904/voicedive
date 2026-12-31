@@ -8,6 +8,7 @@ struct HUD: View {
     @ObservedObject var place: Place
     let start: () -> Void, setUp: () -> Void
     var openSettings: () -> Void = {}
+    @AppStorage("hotkeyMode") private var hotkeyModeRaw = HotkeyMode.qSpace.rawValue
     @State private var typed = ""
     @FocusState private var field: Bool
 
@@ -30,7 +31,7 @@ struct HUD: View {
     }
 
     private var strip: some View {
-        let caps = Hotkey.currentMode.keyCaps
+        let caps = (HotkeyMode(rawValue: hotkeyModeRaw) ?? .qSpace).keyCaps
         return HStack(spacing: 9) {
             Wave(motion: .still).frame(width: 19, height: 20)
             HStack(spacing: 4) {

@@ -40,6 +40,7 @@ struct SettingsView: View {
 
     // Tab 1: Hotkey, Pause, TTS, Gateway
     @State private var hotkeyMode = Hotkey.currentMode
+    @State private var lastModifierSeen = ""
     @State private var pauseSeconds = 1.0
     @State private var ttsProvider = Mouth.provider
     @State private var ttsBaseURL = ""
@@ -103,6 +104,7 @@ struct SettingsView: View {
         .frame(width: 660, height: 600)
         .onAppear {
             loadAll()
+            Hotkey.onModifierDiagnostic = { msg in lastModifierSeen = msg }
             Task {
                 gatewayRunning = await GatewayControl.isRunning()
                 if availableModels.isEmpty, brain.isReady, !offlineOnly {
@@ -110,6 +112,7 @@ struct SettingsView: View {
                 }
             }
         }
+        .onDisappear { Hotkey.onModifierDiagnostic = nil }
         .onReceive(Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()) { _ in
             let m = Permission.missing
             if m != missing { missing = m }
@@ -411,20 +414,28 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 14) {
                 GroupBox(L("唤醒快捷键 & 对讲机模式（立即生效）", "Global Hotkey & Push-to-Talk")) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Picker(L("触发方式", "Mode"), selection: Binding(
-                            get: { hotkeyMode },
-                            set: { v in
-                                hotkeyMode = v
-                                UserDefaults.standard.set(v.rawValue, forKey: "hotkeyMode")
-                                onSaved()
-                            }
-                        )) {
+                        Picker(L("触发方式", "Mode"), selection: $hotkeyMode) {
                             ForEach(HotkeyMode.allCases, id: \.self) { m in Text(m.title).tag(m) }
                         }
+                        .onChange(of: hotkeyMode) { _, v in
+                            UserDefaults.standard.set(v.rawValue, forKey: "hotkeyMode")
+                            UserDefaults.standard.synchronize()
+                            Log.note("hotkey mode switched to \(v.rawValue)")
+                            onSaved()
+                        }
                         Text(hotkeyMode.isPushToTalk
-                             ? L("对讲机模式：按住按键期间放心说话不会被抢断，松手后立刻提交（省去 0.6~1.2 秒尾停等待）。按住期间若按下其他组合键会自动取消。", "Push-to-Talk: hold to speak without cutoffs; release sends immediately.")
+                             ? L("对讲机模式：首次按住会预热麦克风（约 1 秒），就绪后保持静音待命；之后每次按住 0 毫秒开始收音、松手立刻发送。若外接键盘无独立右 ⌥，请选“任意 ⌥”或“Fn”。", "Push-to-Talk: first press warms up the mic and stays in muted standby; subsequent holds record in 0ms and send on release.")
                              : L("开关模式：按一次开始持续收听，再按一次结束会话。", "Toggle mode: press once to start listening, press again to stop."))
                             .font(.system(size: 11)).foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Image(systemName: lastModifierSeen.isEmpty ? "keyboard" : "checkmark.circle.fill")
+                                .foregroundStyle(lastModifierSeen.isEmpty ? Color.secondary : Color.green)
+                                .font(.system(size: 11))
+                            Text(lastModifierSeen.isEmpty
+                                 ? L("按键自检：现在按下右 ⌥ / 左 ⌥ / 右 ⌘ / Fn 可实时验证系统是否收到修饰键", "Key test: press Right ⌥ / Left ⌥ / Right ⌘ / Fn now to verify detection")
+                                 : L("已检测到修饰键：\(lastModifierSeen)", "Detected: \(lastModifierSeen)"))
+                                .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                        }
 
                         HStack {
                             Text(L("说完后停顿等待（非对讲机模式）", "End-of-speech pause")).font(.system(size: 12))

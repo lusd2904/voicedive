@@ -22,5 +22,5 @@ ditto "$ROOT/build/VoiceDive.app" /Applications/VoiceDive.app
 codesign --verify --strict /Applications/VoiceDive.app
 
 echo "==> [4/4] Launching /Applications/VoiceDive.app..."
-open -n /Applications/VoiceDive.app --args --quiet "$@"
+open /Applications/VoiceDive.app --args --quiet "$@"
 echo "Done! Installed $(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' /Applications/VoiceDive.app/Contents/Info.plist)"

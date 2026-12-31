@@ -100,7 +100,7 @@ final class Eyes: @unchecked Sendable {
                 guard let self else { return }
                 if self.active == nil || self.active === f {
                     // Large visual changes (clicks, popups, scrolls) refresh quickly; tiny 1-3 tile blinks (caret/clock) coalesce lazily.
-                    self.schedule(hits <= 3 ? 0.65 : 0.14)
+                    self.schedule(hits <= 3 ? 1.5 : 0.14)
                 }
             }
             try await f.start(d, hiding: hidden, on: q); fresh.append(f)

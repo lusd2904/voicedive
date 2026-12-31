@@ -40,17 +40,26 @@ public enum HotkeyMode: String, CaseIterable, Codable, Sendable, Equatable {
     case optionSpace = "option_space"
     case cmdShiftSpace = "cmd_shift_space"
     case pttRightOption = "ptt_right_option"
+    case pttAnyOption = "ptt_any_option"
     case pttRightCommand = "ptt_right_command"
+    case pttFn = "ptt_fn"
 
-    public var isPushToTalk: Bool { self == .pttRightOption || self == .pttRightCommand }
+    public var isPushToTalk: Bool {
+        switch self {
+        case .pttRightOption, .pttAnyOption, .pttRightCommand, .pttFn: return true
+        default: return false
+        }
+    }
 
     public var title: String {
         switch self {
         case .qSpace: return L("Q + 空格（切换开关）", "Q + Space (Toggle)")
         case .optionSpace: return L("⌥ Option + 空格（切换开关）", "⌥ Option + Space (Toggle)")
         case .cmdShiftSpace: return L("⌘ + ⇧ + 空格（切换开关）", "⌘ + ⇧ + Space (Toggle)")
-        case .pttRightOption: return L("按住右 ⌥ Option 说话，松开立刻提交（对讲机）", "Hold Right ⌥ Option, release to send (Push-to-Talk)")
-        case .pttRightCommand: return L("按住右 ⌘ Command 说话，松开立刻提交（对讲机）", "Hold Right ⌘ Command, release to send (Push-to-Talk)")
+        case .pttRightOption: return L("按住右 ⌥ Option 说话，松开发送（对讲机）", "Hold Right ⌥ Option, release to send (PTT)")
+        case .pttAnyOption: return L("按住任意 ⌥ Option 说话，松开发送（对讲机，兼容外接键盘）", "Hold Any ⌥ Option, release to send (PTT)")
+        case .pttRightCommand: return L("按住右 ⌘ Command 说话，松开发送（对讲机）", "Hold Right ⌘ Command, release to send (PTT)")
+        case .pttFn: return L("按住 Fn / 🌐 说话，松开发送（对讲机）", "Hold Fn / 🌐, release to send (PTT)")
         }
     }
 
@@ -60,7 +69,9 @@ public enum HotkeyMode: String, CaseIterable, Codable, Sendable, Equatable {
         case .optionSpace: return L("⌥ + 空格", "⌥ + Space")
         case .cmdShiftSpace: return L("⌘⇧ + 空格", "⌘⇧ + Space")
         case .pttRightOption: return L("按住右 ⌥", "Hold Right ⌥")
+        case .pttAnyOption: return L("按住 ⌥", "Hold ⌥")
         case .pttRightCommand: return L("按住右 ⌘", "Hold Right ⌘")
+        case .pttFn: return L("按住 Fn", "Hold Fn")
         }
     }
 
@@ -70,7 +81,9 @@ public enum HotkeyMode: String, CaseIterable, Codable, Sendable, Equatable {
         case .optionSpace: return ["⌥", L("空格", "Space")]
         case .cmdShiftSpace: return ["⌘", "⇧", L("空格", "Space")]
         case .pttRightOption: return [L("按住右⌥", "Hold R⌥")]
+        case .pttAnyOption: return [L("按住⌥", "Hold ⌥")]
         case .pttRightCommand: return [L("按住右⌘", "Hold R⌘")]
+        case .pttFn: return [L("按住Fn", "Hold Fn")]
         }
     }
 }
