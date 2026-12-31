@@ -3,7 +3,7 @@ import DiveCore
 
 let args = CommandLine.arguments
 Lang.current = UserDefaults.standard.string(forKey: "lang").flatMap(Lang.init) ?? Lang.system()   // "-lang en" in front of other arguments chooses it for one run
-if args.contains(where: { ["--gallery", "--probe-panel", "--probe-link", "--probe-keys", "--fresh"].contains($0) }) { Keychain.given = "" }
+if args.contains(where: { ["--gallery", "--probe-panel", "--probe-link", "--probe-keys", "--probe-mouth", "--fresh"].contains($0) }) { Keychain.given = "" }
 #if DEBUG || FILM
 if args.contains("--rehearse") || args.contains("--probe-do") || Film.folder != nil { Keychain.given = readLine() ?? "" }
 #endif
@@ -32,10 +32,16 @@ if args.contains("--set-key") {
         Task { await Gallery.run(args[i + 1], only: args.count > i + 2 ? args[i + 2] : nil); exit(0) }
         app.run()
     }
-} else if args.contains("--probe-panel") || args.contains("--probe-link") || args.contains("--probe-keys") {
+} else if args.contains("--probe-panel") || args.contains("--probe-link") || args.contains("--probe-keys") || args.contains("--probe-mouth") {
     MainActor.assumeIsolated {
         let app = NSApplication.shared; app.setActivationPolicy(.prohibited)
-        Task { let ok = args.contains("--probe-panel") ? await Probe.panel() : args.contains("--probe-keys") ? await Probe.keys() : await Probe.link(); exit(ok ? 0 : 1) }
+        Task {
+            let ok = args.contains("--probe-panel") ? await Probe.panel()
+                : args.contains("--probe-keys") ? await Probe.keys()
+                : args.contains("--probe-mouth") ? await Probe.mouth()
+                : await Probe.link()
+            exit(ok ? 0 : 1)
+        }
         app.run()
     }
 } else if args.contains("--probe-open") {

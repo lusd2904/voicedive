@@ -542,12 +542,20 @@ struct SettingsView: View {
                             Toggle(L("登录 macOS 时自动启动本地智能体网关（LaunchAgent）", "Start gateway automatically at macOS login (LaunchAgent)"), isOn: Binding(
                                 get: { gatewayAutostart },
                                 set: { enabled in
-                                    let res = GatewayControl.setAutostart(enabled)
-                                    gatewayAutostart = GatewayControl.isAutostartEnabled
-                                    gatewayNote = res.message
-                                    Task { gatewayRunning = await GatewayControl.isRunning() }
+                                    gatewayBusy = true
+                                    Task.detached {
+                                        let res = GatewayControl.setAutostart(enabled)
+                                        let auto = GatewayControl.isAutostartEnabled
+                                        let alive = await GatewayControl.isRunning()
+                                        await MainActor.run {
+                                            gatewayBusy = false
+                                            gatewayAutostart = auto
+                                            gatewayRunning = alive
+                                            gatewayNote = res.message
+                                        }
+                                    }
                                 }
-                            )).font(.system(size: 12))
+                            )).font(.system(size: 12)).disabled(gatewayBusy)
                         }
                         if !gatewayNote.isEmpty {
                             Text(gatewayNote).font(.system(size: 11)).foregroundStyle(.secondary)

@@ -113,7 +113,10 @@ import DiveCore
     }
     @objc func startGateway() { Task.detached { _ = GatewayControl.runScript("restart") } }
     @objc func stopGateway() { Task.detached { _ = GatewayControl.runScript("stop") } }
-    @objc func toggleGatewayAutostart() { _ = GatewayControl.setAutostart(!GatewayControl.isAutostartEnabled) }
+    @objc func toggleGatewayAutostart() {
+        let next = !GatewayControl.isAutostartEnabled
+        Task.detached { _ = GatewayControl.setAutostart(next) }
+    }
     /// Changes everything at once: what is shown, said and listened for.
     private func use(_ l: Lang) {
         guard l != Lang.current else { return }

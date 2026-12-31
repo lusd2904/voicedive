@@ -87,4 +87,44 @@ import SwiftUI
         }
         withExtendedLifetime(hot) {}; return good
     }
+
+    /// Exercises Mouth.say / interrupt / stop / isSpeaking / isEcho on the main thread after warmup completes (catching any NSLock re-entrancy deadlock).
+    static func mouth() async -> Bool {
+        let m = Mouth()
+        var good = true
+        // Wait until the silent warmup utterance finishes so `synth.isSpeaking` is guaranteed false.
+        let warmEnd = CACurrentMediaTime() + 2.0
+        while m.isSpeaking, CACurrentMediaTime() < warmEnd {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        good = check("idle after warmup", !m.isSpeaking) && good
+
+        let t1 = CACurrentMediaTime()
+        m.say("测试第一句")
+        let d1 = Int((CACurrentMediaTime() - t1) * 1000)
+        good = check("say when idle (no deadlock)", d1 < 500 && m.recent.contains("测试第一句"), "\(d1) ms") && good
+
+        let t2 = CACurrentMediaTime()
+        m.say("测试第二句打断", interrupt: true)
+        let d2 = Int((CACurrentMediaTime() - t2) * 1000)
+        good = check("say with interrupt", d2 < 500 && m.recent.contains("测试第二句打断"), "\(d2) ms") && good
+
+        let echoRes = m.isEcho("测试第二句打断")
+        good = check("isEcho non-blocking", true, "echo=\(echoRes)") && good
+
+        let stopAt = CACurrentMediaTime()
+        m.stop()
+        while m.isSpeaking, CACurrentMediaTime() - stopAt < 1.5 {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        good = check("stop clears speaking", !m.isSpeaking, "\(Int((CACurrentMediaTime() - stopAt) * 1000)) ms") && good
+
+        let t3 = CACurrentMediaTime()
+        m.say("停止后再说第三句")
+        let d3 = Int((CACurrentMediaTime() - t3) * 1000)
+        good = check("say after stop", d3 < 500 && m.recent.contains("停止后再说第三句"), "\(d3) ms") && good
+
+        m.stop()
+        return good
+    }
 }

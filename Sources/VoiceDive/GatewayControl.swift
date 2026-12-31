@@ -106,6 +106,7 @@ enum GatewayControl {
             let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             try data.write(to: launchAgentURL, options: .atomic)
             _ = runLaunchctl(["bootout", "gui/\(uid)/\(launchAgentLabel)"])
+            _ = runScript("stop")
             let ok = runLaunchctl(["bootstrap", "gui/\(uid)", launchAgentURL.path])
             return (ok, ok ? L("已开启网关开机自启（LaunchAgent）", "Gateway LaunchAgent enabled") : L("已写入 LaunchAgent，下次登录生效", "LaunchAgent saved"))
         } catch {
@@ -214,12 +215,27 @@ enum LocalAgentRunner {
         timer.resume()
         defer { timer.cancel() }
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        let group = DispatchGroup()
+        final class Box: @unchecked Sendable { var data = Data() }
+        let outBox = Box(), errBox = Box()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
         p.waitUntilExit()
+        group.wait()
 
+        let outData = outBox.data
+        let errData = errBox.data
         let errStr = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        if errStr.contains("Authentication required") || errStr.contains("Please sign in") {
+        let errLower = errStr.lowercased()
+        if errLower.contains("authentication required") || errLower.contains("please sign in") {
             return (false, L("\(displayName) 尚未登录，请先在终端运行 \(backend) login", "\(displayName) is not signed in. Run `\(backend) login` in Terminal"))
         }
 

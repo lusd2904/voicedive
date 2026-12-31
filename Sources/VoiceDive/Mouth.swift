@@ -12,13 +12,16 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate,
     private var player: AVAudioPlayer?
     private var ttsTask: Task<Void, Never>?
     private var ttsInFlight = false
+    private var ttsGen: UInt64 = 0
     private let ttsSession: URLSession
     var enabled = true
     var onSay: ((String) -> Void)?
 
     var recent: String { lock.withLock { _recent } }
     var isSpeaking: Bool {
-        synth.isSpeaking || lock.withLock { (player?.isPlaying == true) || ttsInFlight }
+        if synth.isSpeaking { return true }
+        let (p, inFlight) = lock.withLock { (player, ttsInFlight) }
+        return (p?.isPlaying == true) || inFlight
     }
 
     static var provider: String { UserDefaults.standard.string(forKey: "ttsProvider") ?? "system" }
@@ -59,8 +62,9 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate,
         onSay?(s)
         guard enabled else { return }
         if interrupt { stop() }
+        let speakingNow = isSpeaking
         lock.withLock {
-            _recent = String((isSpeaking ? _recent : "").suffix(200)) + " " + s
+            _recent = String((speakingNow ? _recent : "").suffix(200)) + " " + s
         }
 
         // Ultra-short acknowledgements stay on system TTS for instant (<10ms) feedback;
@@ -92,13 +96,21 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate,
         let mainAcc = d.string(forKey: "keychainAccount") ?? Keychain.defaultAccount
         let key = Keychain.read(account: "tts-api-key").flatMap { $0.isEmpty ? nil : $0 } ?? Keychain.read(account: mainAcc)
 
-        lock.withLock {
-            ttsTask?.cancel()
+        let (prevTask, gen) = lock.withLock { () -> (Task<Void, Never>?, UInt64) in
+            let old = ttsTask
+            ttsTask = nil
+            ttsGen &+= 1
             ttsInFlight = true
+            return (old, ttsGen)
         }
+        prevTask?.cancel()
         let task = Task { [weak self] in
             guard let self else { return }
-            defer { self.lock.withLock { self.ttsInFlight = false } }
+            defer {
+                self.lock.withLock {
+                    if self.ttsGen == gen { self.ttsInFlight = false }
+                }
+            }
             var req = URLRequest(url: Endpoint.url(base: base, path: "audio/speech"), timeoutInterval: 12)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -120,11 +132,14 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate,
                 }
                 p.delegate = self
                 p.prepareToPlay()
-                self.lock.withLock {
-                    self.player?.stop()
+                let (oldPlayer, active) = self.lock.withLock { () -> (AVAudioPlayer?, Bool) in
+                    guard self.ttsGen == gen else { return (nil, false) }
+                    let prev = self.player
                     self.player = p
+                    return (prev, true)
                 }
-                p.play()
+                oldPlayer?.stop()
+                if active { p.play() }
             } catch {
                 if !Task.isCancelled {
                     Log.note("tts api error, falling back to system voice")
@@ -132,16 +147,22 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate,
                 }
             }
         }
-        lock.withLock { ttsTask = task }
+        lock.withLock {
+            if ttsGen == gen { ttsTask = task }
+        }
     }
 
     func stop() {
         synth.stopSpeaking(at: .immediate)
-        lock.withLock {
-            ttsTask?.cancel(); ttsTask = nil; ttsInFlight = false
-            player?.stop(); player = nil
+        let (oldTask, oldPlayer) = lock.withLock { () -> (Task<Void, Never>?, AVAudioPlayer?) in
+            let t = ttsTask
+            let p = player
+            ttsTask = nil; ttsGen &+= 1; ttsInFlight = false; player = nil
             quietSince = Date(); asked = [:]
+            return (t, p)
         }
+        oldTask?.cancel()
+        oldPlayer?.stop()
     }
 
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didStart u: AVSpeechUtterance) {
@@ -150,12 +171,18 @@ final class Mouth: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate,
         }
     }
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) { lock.withLock { quietSince = Date() } }
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) { lock.withLock { self.player = nil; quietSince = Date() } }
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        lock.withLock {
+            if self.player === player { self.player = nil }
+            quietSince = Date()
+        }
+    }
 
     /// True when the microphone most likely picked up our own voice.
     func isEcho(_ heard: String) -> Bool {
-        let (speaking, quiet, rec) = lock.withLock { (synth.isSpeaking || (player?.isPlaying == true) || ttsInFlight, quietSince, _recent) }
-        guard speaking || Date().timeIntervalSince(quiet) < 1.2, !rec.isEmpty else { return false }
+        let speakingNow = isSpeaking
+        let (quiet, rec) = lock.withLock { (quietSince, _recent) }
+        guard speakingNow || Date().timeIntervalSince(quiet) < 1.2, !rec.isEmpty else { return false }
         return Echo.matches(heard, said: rec)
     }
 
