@@ -11,17 +11,28 @@ public enum Relay {
 
     /// Agents by their usual name, with other spellings and what the Chinese recogniser makes of them. Longer names come first.
     public static let agents: [(name: String, heard: [String])] = [
-        ("Claude Code", ["claudecode", "cloudcode", "clockcode", "cloco", "克劳德code", "克劳德扣的"]), ("Grok Bot", ["grokbot"]), ("Grok Build", ["grokbuild"]), ("GitHub Copilot", ["githubcopilot", "copilot"]), ("Gemini CLI", ["geminicli"]),
-        ("Claude", ["claude", "claud", "cloud", "clock", "clod", "clo", "克劳德", "克洛德", "克劳的", "克劳", "可劳德"]), ("Codex", ["codex", "codecs", "codes", "todex", "科德克斯", "扣德克斯", "寇德克斯"]), ("ChatGPT", ["chatgpt", "chadgpt", "gpt"]), ("Cursor", ["cursor", "克瑟", "科瑟"]),
+        ("Claude Code", ["claudecode", "cloudcode", "clockcode", "cloco", "克劳德code", "克劳德扣的"]), ("Antigravity IDE", ["antigravityide", "反重力ide"]), ("Grok Bot", ["grokbot"]), ("Grok Build", ["grokbuild"]), ("GitHub Copilot", ["githubcopilot", "copilot"]), ("Gemini CLI", ["geminicli"]), ("T3 Code", ["t3code", "t3", "梯三code"]),
+        ("Claude", ["claude", "claud", "cloud", "clock", "clod", "clo", "克劳德", "克洛德", "克劳的", "克劳", "可劳德"]), ("Codex", ["codex", "codecs", "codes", "todex", "科德克斯", "扣德克斯", "寇德克斯", "考德克斯"]), ("ChatGPT", ["chatgpt", "chadgpt", "gpt"]), ("Cursor", ["cursor", "克瑟", "科瑟"]),
         ("Gemini", ["gemini", "杰米尼", "杰米奈"]), ("Grok", ["grok", "grow", "格罗克", "古罗克"]), ("Kimi", ["kimi"]), ("豆包", ["豆包", "豆糕"]), ("DeepSeek", ["deepseek", "deep", "深度求索"]), ("通义千问", ["通义千问", "千问", "通义", "qwen"]), ("腾讯元宝", ["腾讯元宝", "元宝"]),
-        ("Perplexity", ["perplexity"]), ("Windsurf", ["windsurf"]), ("Trae", ["trae"]), ("Antigravity", ["antigravity"]), ("Kiro", ["kiro"]), ("OpenCode", ["opencode"]), ("Manus", ["manus"]), ("Orca", ["orca"]), ("Warp", ["warp"]), ("Zed", ["zed"]),
+        ("Perplexity", ["perplexity"]), ("Windsurf", ["windsurf"]), ("Trae", ["trae"]), ("Antigravity", ["antigravity", "antigrav", "反重力", "安提格拉维蒂", "安蒂格拉维蒂", "阿吉"]), ("Kiro", ["kiro"]), ("OpenCode", ["opencode"]), ("Manus", ["manus"]), ("Orca", ["orca"]), ("Warp", ["warp"]), ("Zed", ["zed"]),
     ]
     /// Apps that go by another name on the Mac than in conversation: Codex lives inside the ChatGPT app, for one.
     public static let bundles: [String: [String]] = [
-        "Claude": ["com.anthropic.claudefordesktop"], "ChatGPT": ["com.openai.chat", "com.openai.codex"], "Codex": ["com.openai.codex"], "Cursor": ["com.todesktop.230313mzl4w4u92"], "豆包": ["com.bot.pc.doubao", "com.work.pc.doubao"],
+        "Claude": ["com.anthropic.claudefordesktop"],
+        "ChatGPT": ["com.openai.chat", "com.openai.codex"],
+        "Codex": ["com.openai.codex"],
+        "Antigravity": ["com.google.antigravity", "com.google.antigravity-ide"],
+        "Antigravity IDE": ["com.google.antigravity-ide"],
+        "T3 Code": ["com.t3tools.t3code"],
+        "Cursor": ["com.todesktop.230313mzl4w4u92"],
+        "Gemini": ["com.google.GeminiMacOS"],
+        "Grok": ["com.grokapp.desktop"],
+        "Grok Bot": ["com.anysphere.sand"],
+        "Orca": ["com.stablyai.orca"],
+        "豆包": ["com.bot.pc.doubao", "com.work.pc.doubao"],
     ]
     /// Other spellings that the English recogniser uses. The Chinese list is no good here: "clock" and "deep" are everyday words.
-    private static let english: [String: [String]] = ["Claude Code": ["cloudcode", "clodcode", "clawedcode"], "Claude": ["claud", "clod", "cloud", "clawed", "clode"], "Codex": ["codecs", "kodex", "goldex", "godex", "godecs", "goldexs"], "ChatGPT": ["chadgpt", "gpt"], "Grok": ["grock", "groc"], "Grok Bot": ["grockbot", "grokbob", "grockbob", "grockbach", "grokbach", "grockback", "grokbought", "grockbought", "growbot", "grogbot", "grockbut", "grokbut", "grokbat", "grockbat", "grockbop", "grokbop"], "Grok Build": ["grockbuild", "grokbuilt", "grockbuilt", "grokbill", "growbuild", "gropbild"], "Gemini": ["jemini", "geminy", "jemmyandi", "gemmini"], "GitHub Copilot": ["copilot"],
+    private static let english: [String: [String]] = ["Claude Code": ["cloudcode", "clodcode", "clawedcode"], "Claude": ["claud", "clod", "cloud", "clawed", "clode"], "Codex": ["codecs", "kodex", "goldex", "godex", "godecs", "goldexs"], "ChatGPT": ["chadgpt", "gpt"], "Grok": ["grock", "groc"], "Grok Bot": ["grockbot", "grokbob", "grockbob", "grockbach", "grokbach", "grockback", "grokbought", "grockbought", "growbot", "grogbot", "grockbut", "grokbut", "grokbat", "grockbat", "grockbop", "grokbop"], "Grok Build": ["grockbuild", "grokbuilt", "grockbuilt", "grokbill", "growbuild", "gropbild"], "Gemini": ["jemini", "geminy", "jemmyandi", "gemmini"], "Antigravity": ["antigrav", "antegravity", "auntgravity"], "Antigravity IDE": ["antigravityide", "antigravide"], "T3 Code": ["t3code", "tthreecode"], "GitHub Copilot": ["copilot"],
                                                        "豆包": ["doubao"], "通义千问": ["qwen", "tongyi"], "腾讯元宝": ["yuanbao"], "Kimi": ["kimmy"]]
     /// The agent's name for the reader.
     public static func shown(_ name: String) -> String { L(name, ["豆包": "Doubao", "通义千问": "Qwen", "腾讯元宝": "Yuanbao"][name] ?? name) }
@@ -37,7 +48,7 @@ public enum Relay {
     }
     /// Whether the app in front is one that "它" can mean: an agent, a terminal, or a browser showing one. Chats with people are not.
     public static func isAgent(app: String, title: String, bundleID: String) -> Bool {
-        if Gate.terminals.contains(bundleID) || agent(named: app) != nil { return true }
+        if Gate.terminals.contains(bundleID) || agent(named: app) != nil || bundles.values.contains(where: { $0.contains(bundleID) }) { return true }
         guard browsers.contains(bundleID) else { return false }
         let t = title.lowercased(); return agents.contains { a in a.name.count > 3 && t.contains(a.name.lowercased()) }
     }
@@ -126,7 +137,7 @@ public enum Relay {
     }
 
     /// Agents whose names may be guessed from the sound. Terminals are left out: a wrong guess there would run a command.
-    static let guessable: Set<String> = ["Claude", "Codex", "ChatGPT", "Cursor", "Gemini", "Grok", "Kimi", "DeepSeek", "Perplexity", "Windsurf"]
+    static let guessable: Set<String> = ["Claude", "Codex", "ChatGPT", "Cursor", "Gemini", "Grok", "Kimi", "DeepSeek", "Perplexity", "Windsurf", "Antigravity"]
     /// People whose names sound just like an agent's.
     static let people: Set<String> = ["claudia", "claudio", "clyde", "claudie", "cloe", "chloe"]
     /// The consonants of a word as they sound, so that "Jaminie" and "Gemini" are the same: jmn.

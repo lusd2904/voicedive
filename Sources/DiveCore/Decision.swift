@@ -60,6 +60,7 @@ public struct DecisionRequest: Sendable {
         ("look", L("目标大概在屏幕上，但候选里没有（例如没有文字的图标）", "The target is probably on the screen but not among the candidates (an icon without a label, for example)")),
     ] }
     private var payload: Data
+    public let stateText: String
     public var actions: [String: Action]
 
     public init(heard: String, state: ScreenState, actions: [Action], history: [String] = [], before: [String] = [], known: [String] = [], seed: UInt64 = 1) {
@@ -80,12 +81,43 @@ public struct DecisionRequest: Sendable {
             "finished": ["type": "noul", "instructions": L("只看“用户说”这句话：它是一句已经说完的话，而不是说到一半？", "Looking only at what the user said: is it a finished sentence, rather than one cut off half way?")],
             "single": ["type": "noul", "instructions": L("只做一个动作就能满足用户这句话的全部要求？", "Does a single action satisfy everything the user asked for in this sentence?")],
         ]
+        stateText = s
         payload = (try? JSONSerialization.data(withJSONObject: ["state": s, "questions": q])) ?? Data("{}".utf8)
         self.actions = map
     }
 
-    /// The same question addressed to a given model.
+    /// The same question addressed to a given model (OpenRouter `/decisions` format).
     public func body(model: String) -> Data { Data("{\"model\":\"\(model)\",".utf8) + payload.dropFirst() }
+
+    /// Standard OpenAI `/chat/completions` JSON-mode request body for `chat_json` decision mode.
+    public func chatJSONBody(model: String, useResponseFormat: Bool = true, includeOpenRouterFields: Bool = false, thinkingMode: ThinkingMode = .auto) -> Data {
+        let exitsText = Self.exits.map { "\($0.id)=\($0.text)" }.joined(separator: "; ")
+        let sys = L("""
+        macOS语音控制单步分类器。按屏幕状态从候选ID(c1,c2…)或退出ID(\(exitsText))中选唯一最匹配项，能动手满足优先选动作ID。
+        禁止输出思考过程或Markdown，只输出一行紧凑JSON：
+        {"next":{"choice":"<id>","confidence":0.95},"risky":0.0,"finished":1.0,"single":1.0}
+        字段(0~1)：risky=是否涉及发送/拨打/提交/删除/丢弃/付款；finished=用户这句话是否已说完；single=只做这一步是否就满足全部要求。
+        """, """
+        macOS voice-control single-step classifier. Pick exactly one ID from action IDs (c1, c2...) or exit IDs (\(exitsText)); prefer an action ID if it satisfies the request.
+        Output ONLY one compact JSON line with no reasoning or Markdown:
+        {"next":{"choice":"<id>","confidence":0.95},"risky":0.0,"finished":1.0,"single":1.0}
+        Scores (0-1): risky=send/call/submit/delete/discard/pay; finished=utterance is complete; single=one step satisfies the whole request.
+        """)
+        var obj: [String: Any] = [
+            "model": model,
+            "stream": false,
+            "temperature": 0,
+            "max_tokens": 100,
+            "messages": [
+                ["role": "system", "content": sys],
+                ["role": "user", "content": stateText],
+            ],
+        ]
+        if useResponseFormat { obj["response_format"] = ["type": "json_object"] }
+        for (k, v) in thinkingMode.extraFields(isOpenRouter: includeOpenRouterFields) { obj[k] = v }
+        if includeOpenRouterFields { obj["usage"] = ["include": true] }
+        return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+    }
 }
 
 struct SplitMix: RandomNumberGenerator {
@@ -114,14 +146,123 @@ public struct Decision: Sendable, Equatable {
         func noul(_ k: String, _ d: Double) -> Double { ((a[k] as? [String: Any])?["noul"] as? NSNumber)?.doubleValue ?? d }
         risky = noul("risky", 0); finished = noul("finished", 1); single = noul("single", 0)
         usage = Usage(answer: root)
-        switch id {
-        case "done": choice = .done
-        case "answer": choice = .answer
-        case "write": choice = .write
-        case "plan": choice = .plan
-        case "look": choice = .look
-        default: guard let act = actions[id] else { return nil }; choice = .act(act)
+        guard let resolved = Self.resolveChoice(id, actions: actions) else { return nil }
+        choice = resolved
+    }
+
+    /// Parses either a standard OpenAI `/chat/completions` JSON response or a bare `chat_json` object:
+    /// `{"next":{"choice":"<id>","confidence":0.95},"risky":0.0,"finished":0.0,"single":0.0}`.
+    public init?(chatJSONData data: Data, actions: [String: Action]) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let payload: [String: Any]
+        if let choices = root["choices"] as? [[String: Any]],
+           let message = choices.first?["message"] as? [String: Any],
+           let content = Self.extractContent(from: message),
+           let parsed = Self.parseJSONObject(from: content) {
+            payload = parsed
+        } else if root["next"] != nil || root["choice"] != nil {
+            payload = root
+        } else {
+            return nil
         }
+
+        let id: String
+        let rawConfidence: Double
+        if let next = payload["next"] as? [String: Any], let c = next["choice"] as? String {
+            id = c.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let probs = next["probabilities"] as? [String: Any], let p = Self.score(probs[id]) {
+                rawConfidence = p
+            } else {
+                rawConfidence = Self.score(next["confidence"]) ?? Self.score(payload["confidence"]) ?? 0
+            }
+        } else if let c = (payload["next"] as? String) ?? (payload["choice"] as? String) {
+            id = c.trimmingCharacters(in: .whitespacesAndNewlines)
+            rawConfidence = Self.score(payload["confidence"]) ?? 0
+        } else {
+            return nil
+        }
+
+        guard let resolved = Self.resolveChoice(id, actions: actions) else { return nil }
+        choice = resolved
+        confidence = Self.clamp(rawConfidence)
+        risky = Self.clamp(Self.score(payload["risky"]) ?? 0)
+        finished = Self.clamp(Self.score(payload["finished"]) ?? 1)
+        single = Self.clamp(Self.score(payload["single"]) ?? 0)
+        usage = Usage(answer: root)
+    }
+
+    private static func resolveChoice(_ id: String, actions: [String: Action]) -> Choice? {
+        switch id {
+        case "done": return .done
+        case "answer": return .answer
+        case "write": return .write
+        case "plan": return .plan
+        case "look": return .look
+        default: return actions[id].map(Choice.act)
+        }
+    }
+
+    private static func clamp(_ v: Double) -> Double { min(1, max(0, v.isFinite ? v : 0)) }
+
+    private static func score(_ raw: Any?) -> Double? {
+        switch raw {
+        case let n as NSNumber: return n.doubleValue
+        case let s as String: return Double(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        case let d as [String: Any]: return score(d["noul"]) ?? score(d["score"]) ?? score(d["value"])
+        default: return nil
+        }
+    }
+
+    private static func extractContent(from message: [String: Any]) -> String? {
+        if let s = message["content"] as? String { return s }
+        if let parts = message["content"] as? [[String: Any]] {
+            let text = parts.compactMap { $0["text"] as? String }.joined()
+            return text.isEmpty ? nil : text
+        }
+        return nil
+    }
+
+    private static func parseJSONObject(from text: String) -> [String: Any]? {
+        var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip optional reasoning blocks such as <think>...</think> emitted by local reasoning models.
+        if let re = try? NSRegularExpression(pattern: #"<think>[\s\S]*?</think>"#, options: [.caseInsensitive]) {
+            cleaned = re.stringByReplacingMatches(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned), withTemplate: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // Strip outer Markdown code fence if present.
+        if cleaned.hasPrefix("```") {
+            let lines = cleaned.components(separatedBy: .newlines)
+            if lines.count >= 3, lines.last?.trimmingCharacters(in: .whitespaces).hasPrefix("```") == true {
+                cleaned = lines.dropFirst().dropLast().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if let obj = try? JSONSerialization.jsonObject(with: Data(cleaned.utf8)) as? [String: Any] { return obj }
+        // Fallback: scan balanced JSON object spans in case prose before/after contains braces.
+        var depth = 0, inString = false, escaped = false, start: String.Index?
+        var candidates: [[String: Any]] = []
+        for idx in cleaned.indices {
+            let ch = cleaned[idx]
+            if inString {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inString = false }
+                continue
+            }
+            if ch == "\"" { inString = true; continue }
+            if ch == "{" {
+                if depth == 0 { start = idx }
+                depth += 1
+            } else if ch == "}", depth > 0 {
+                depth -= 1
+                if depth == 0, let s = start {
+                    if let obj = try? JSONSerialization.jsonObject(with: Data(cleaned[s...idx].utf8)) as? [String: Any] {
+                        candidates.append(obj)
+                    }
+                    start = nil
+                }
+            }
+        }
+        if let matched = candidates.last(where: { $0["next"] != nil || $0["choice"] != nil }) { return matched }
+        return candidates.last
     }
 }
 

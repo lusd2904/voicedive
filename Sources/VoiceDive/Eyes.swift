@@ -18,10 +18,10 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
     fileprivate var touched: Set<Int> = []   // tiles that changed since the last mark
     private var prints: [UInt64] = []
     private var stream: SCStream?
-    private let changed: (Feed) -> Void
+    private let changed: (Feed, Int) -> Void
     private static let cols = 32, rows = 20
 
-    init(frame: CGRect, changed: @escaping (Feed) -> Void) { self.frame = frame; self.changed = changed }
+    init(frame: CGRect, changed: @escaping (Feed, Int) -> Void) { self.frame = frame; self.changed = changed }
 
     func start(_ d: SCDisplay, hiding: [SCRunningApplication], on q: DispatchQueue) async throws {
         let c = SCStreamConfiguration()
@@ -48,15 +48,16 @@ final class Feed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
         }
         CVPixelBufferUnlockBaseAddress(px, .readOnly)
         last = px
-        var box = CGRect.null
+        var box = CGRect.null, hits = 0
         let tw = frame.width / CGFloat(cols), th = frame.height / CGFloat(rows)
         for i in now.indices where prints.isEmpty || prints[i] != now[i] {
+            hits += 1
             touched.insert(i)
             box = box.union(CGRect(x: frame.minX + CGFloat(i % cols) * tw, y: frame.minY + CGFloat(i / cols) * th, width: tw, height: th))
         }
         prints = now
         guard !box.isNull else { return }
-        dirty = dirty.union(box); changed(self)
+        dirty = dirty.union(box); changed(self, hits)
     }
 }
 
@@ -72,6 +73,7 @@ final class Eyes: @unchecked Sendable {
     private var pending: DispatchWorkItem?
     private var text: [ScreenItem] = []
     private var textWindow = ""
+    private var lastOCRAt = 0.0
     private var reading = false, again = false
     private var primed: Set<pid_t> = []
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
@@ -89,16 +91,28 @@ final class Eyes: @unchecked Sendable {
 
     private func watchDisplays() async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let hidden = content.applications.filter { $0.processID == getpid() || Gate.hiddenBundles.contains($0.bundleIdentifier) }
+        let hidden = content.applications.filter { $0.processID == getpid() || Gate.isHidden($0.bundleIdentifier) }
         let old = q.sync { let o = feeds; feeds = []; active = nil; return o }
         old.forEach { $0.stop() }
         var fresh: [Feed] = []
         for d in content.displays {
-            let f = Feed(frame: CGDisplayBounds(d.displayID)) { [weak self] f in guard let self else { return }; if self.active == nil || self.active === f { self.schedule(0.1) } }
+            let f = Feed(frame: CGDisplayBounds(d.displayID)) { [weak self] f, hits in
+                guard let self else { return }
+                if self.active == nil || self.active === f {
+                    // Large visual changes (clicks, popups, scrolls) refresh quickly; tiny 1-3 tile blinks (caret/clock) coalesce lazily.
+                    self.schedule(hits <= 3 ? 0.65 : 0.14)
+                }
+            }
             try await f.start(d, hiding: hidden, on: q); fresh.append(f)
         }
         q.sync { feeds = fresh }
         Log.note("watching \(fresh.count) display(s)"); refresh(after: 0.2)
+    }
+
+    /// Rebuilds the ScreenCaptureKit exclusion list immediately after custom privacy-blocked apps change.
+    func reloadPrivacyFilter() {
+        guard watching else { return }
+        Task { try? await watchDisplays() }
     }
 
     var watching: Bool { !observers.isEmpty || q.sync { !feeds.isEmpty } }
@@ -114,14 +128,14 @@ final class Eyes: @unchecked Sendable {
     func mark() { q.sync { feeds.forEach { $0.touched = [] } } }
     func moved(_ area: CGRect) -> Double { q.sync { feeds.map { $0.share(area) }.max() ?? 0 } }
     func refresh(after d: Double) { q.async { self.schedule(d) } }
-    /// Waits for quiet, but never longer than half a second while something keeps moving.
+    /// Waits for quiet, but never longer than 0.7s while something keeps moving.
     private func schedule(_ delay: Double) {
         let now = CACurrentMediaTime()
         if pending == nil { firstChange = now }
         pending?.cancel()
         let w = DispatchWorkItem { [weak self] in self?.settle() }
         pending = w
-        q.asyncAfter(deadline: .now() + min(delay, max(0, firstChange + 0.5 - now)), execute: w)
+        q.asyncAfter(deadline: .now() + min(delay, max(0, firstChange + 0.7 - now)), execute: w)
     }
     private func settle() {
         pending = nil
@@ -151,7 +165,7 @@ final class Eyes: @unchecked Sendable {
         s.app = Self.name(app.localizedName ?? "", app.processIdentifier); s.bundleID = app.bundleIdentifier ?? ""
         s.windows = Self.windows(front: app.processIdentifier)
         s.windowTitle = s.windows.first?.title ?? ""
-        if !Gate.hiddenBundles.contains(s.bundleID) {
+        if !Gate.isHidden(s.bundleID) {
             s.items = controls(app.processIdentifier)
             let labelled = s.items.lazy.filter { $0.kind != "文字" }.count
             if let front = s.windows.first?.frame {
@@ -160,16 +174,35 @@ final class Eyes: @unchecked Sendable {
                 if labelled < 25, let px, !win.isEmpty {
                     let id = "\(app.processIdentifier)|\(s.windowTitle)|\(win)"
                     var area = changed.isNull ? .null : changed.insetBy(dx: -12, dy: -12).intersection(win)
-                    if id != textWindow || area.width * area.height > 0.5 * win.width * win.height { area = win; text = []; textWindow = id }
-                    if !area.isEmpty { text.removeAll { $0.frame.intersects(area) }; text += Self.recognise(px, area, display) }
+                    let winArea = max(1, win.width * win.height)
+                    let areaRatio = area.isEmpty ? 0 : (area.width * area.height) / winArea
+                    let sameWin = id == textWindow
+                    let now = CACurrentMediaTime()
+                    if !sameWin || areaRatio > 0.5 {
+                        area = win; text = []; textWindow = id
+                    }
+                    // Skip repeated full/partial OCR on tiny cursor blinks or clock ticks when nothing substantial changed.
+                    let shouldOCR = !area.isEmpty && (!sameWin || areaRatio >= 0.015 || now - lastOCRAt >= 1.5)
+                    if shouldOCR {
+                        text.removeAll { $0.frame.intersects(area) }
+                        text += Self.recognise(px, area, display)
+                        lastOCRAt = now
+                    }
                     let known = s.items
                     s.items += text.filter { t in !known.contains { $0.frame.contains(t.center) && ($0.name.contains(t.name) || t.name.contains($0.name)) && $0.frame.height < 80 } }
                 }
             }
         }
         s.updated = Date()
-        lock.withLock { s.version = _state.version + 1; _state = s }
-        Log.note("eyes \(Int((CACurrentMediaTime() - t0) * 1000)) ms, \(s.items.count) items, \(s.items.filter { $0.source == .text }.count) from text")
+        let changedMeaningfully = lock.withLock { () -> Bool in
+            let same = _state.app == s.app && _state.bundleID == s.bundleID && _state.windowTitle == s.windowTitle && _state.items.count == s.items.count && zip(_state.items, s.items).allSatisfy { $0.kind == $1.kind && $0.name == $1.name }
+            s.version = same ? _state.version : _state.version + 1
+            _state = s
+            return !same
+        }
+        if changedMeaningfully {
+            Log.note("eyes \(Int((CACurrentMediaTime() - t0) * 1000)) ms, \(s.items.count) items, \(s.items.filter { $0.source == .text }.count) from text")
+        }
     }
 
     /// Just which window is in front and where, cheap enough to ask for many times a second.
@@ -188,7 +221,7 @@ final class Eyes: @unchecked Sendable {
         let all = l.compactMap { d -> WindowInfo? in
             guard d[kCGWindowLayer] as? Int == 0, let pid = d[kCGWindowOwnerPID] as? Int32, pid != getpid(), let b = d[kCGWindowBounds], let r = CGRect(dictionaryRepresentation: b as! CFDictionary), r.width > 80, r.height > 60 else { return nil }
             // Password managers and system prompts: not even the window title is kept.
-            let hidden = Gate.hiddenBundles.contains(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
+            let hidden = Gate.isHidden(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
             return WindowInfo(app: name(d[kCGWindowOwnerName] as? String ?? "", pid), title: hidden ? "" : d[kCGWindowName] as? String ?? "", pid: pid, frame: r)
         }
         guard let i = all.firstIndex(where: { $0.pid == front }) else { return all }
@@ -285,17 +318,22 @@ final class Eyes: @unchecked Sendable {
     }
 
     /// The front window as a small JPEG, for questions that need the actual picture.
-    func picture(maxSide: CGFloat = 1280) -> (jpeg: Data, area: CGRect)? {
-        guard !Gate.hiddenBundles.contains(state.bundleID), let win = state.windows.first?.frame else { return nil }
+    /// Resolution and JPEG quality can be tuned via UserDefaults("screenshotMaxSide") and UserDefaults("screenshotQuality").
+    func picture(maxSide: CGFloat? = nil) -> (jpeg: Data, area: CGRect)? {
+        guard !Gate.isHidden(state.bundleID), let win = state.windows.first?.frame else { return nil }
         let now = q.sync { () -> (CVPixelBuffer?, CGRect) in (active?.last, active?.frame ?? .null) }
         guard let px = now.0 else { return nil }
         let display = now.1, area = win.intersection(display)
         guard !area.isEmpty else { return nil }
+        let configuredSide = UserDefaults.standard.double(forKey: "screenshotMaxSide")
+        let targetSide = maxSide ?? (configuredSide >= 480 ? CGFloat(configuredSide) : 1024)
+        let configuredQuality = UserDefaults.standard.double(forKey: "screenshotQuality")
+        let quality = (0.3...0.95).contains(configuredQuality) ? configuredQuality : 0.7
         let k = CGFloat(CVPixelBufferGetWidth(px)) / display.width, H = CGFloat(CVPixelBufferGetHeight(px))
         let crop = CGRect(x: (area.minX - display.minX) * k, y: H - (area.maxY - display.minY) * k, width: area.width * k, height: area.height * k)
-        let s = min(1, maxSide / max(crop.width, crop.height))
+        let s = min(1, targetSide / max(crop.width, crop.height))
         let img = CIImage(cvPixelBuffer: px).cropped(to: crop).transformed(by: .init(translationX: -crop.minX, y: -crop.minY)).transformed(by: .init(scaleX: s, y: s))
-        guard let d = CIContext().jpegRepresentation(of: img, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.7]) else { return nil }
+        guard let d = CIContext().jpegRepresentation(of: img, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality]) else { return nil }
         return (d, area)
     }
     /// A file open in a code editor, or a browser's address bar, takes text too, but it is no place for a message.

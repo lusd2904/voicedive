@@ -8,15 +8,19 @@ rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/VoiceDive "$APP/Contents/MacOS/VoiceDive"
 strip -S -x "$APP/Contents/MacOS/VoiceDive" 2>/dev/null   # the names of folders on the Mac it was built on are nobody's business
 cp LICENSE "$APP/Contents/Resources/"
+mkdir -p "$APP/Contents/Resources/gateway"
+cp scripts/agent_gateway.py scripts/gateway.sh "$APP/Contents/Resources/gateway/"
+chmod +x "$APP/Contents/Resources/gateway/agent_gateway.py" "$APP/Contents/Resources/gateway/gateway.sh"
 # The icon is a layered one, so macOS lights it and follows the light, dark and clear looks. It can be edited in Icon Composer.
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 xcrun actool packaging/AppIcon.icon --compile "$APP/Contents/Resources" --app-icon AppIcon --platform macosx --minimum-deployment-target 26.0 --output-partial-info-plist "$TMP/icon.plist" --errors --output-format human-readable-text > "$TMP/log" || { cat "$TMP/log"; exit 1; }
 [ -f "$APP/Contents/Resources/Assets.car" ] || { cat "$TMP/log"; echo "no icon was made"; exit 1; }
-cat > "$APP/Contents/Info.plist" <<'P'
+BUNDLE_ID="${BUNDLE_ID:-com.local.voicedive}"
+cat > "$APP/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>dev.voicedive.app</string>
+<key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
 <key>CFBundleName</key><string>VoiceDive</string>
 <key>CFBundleExecutable</key><string>VoiceDive</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -30,7 +34,7 @@ cat > "$APP/Contents/Info.plist" <<'P'
 <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
 <key>LSUIElement</key><true/>
 <key>NSHumanReadableCopyright</key><string>Copyright 2026 Kin Gao. PolyForm Noncommercial License 1.0.0.</string>
-<key>NSMicrophoneUsageDescription</key><string>To hear you while a session is on. Speech is recognised on this Mac and recordings never leave it; the recognised text goes to the models on OpenRouter.</string>
+<key>NSMicrophoneUsageDescription</key><string>To hear you while a session is on. Speech is recognised on this Mac and recordings never leave it; the recognised text goes to your configured model API.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>To turn what you say into text on this Mac.</string>
 <key>NSAppleEventsUsageDescription</key><string>To change the system volume.</string>
 </dict></plist>
@@ -39,7 +43,7 @@ mkdir -p "$APP/Contents/Resources/en.lproj" "$APP/Contents/Resources/zh-Hans.lpr
 echo '"CFBundleDisplayName" = "VoiceDive";' > "$APP/Contents/Resources/en.lproj/InfoPlist.strings"
 cat > "$APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'P'
 "CFBundleDisplayName" = "VoiceDive";
-"NSMicrophoneUsageDescription" = "会话开启时听你说话，识别在本机完成，录音不上传；识别出的文字会发给 OpenRouter 上的模型。";
+"NSMicrophoneUsageDescription" = "会话开启时听你说话，识别在本机完成，录音不上传；识别出的文字会发给你配置的模型接口。";
 "NSSpeechRecognitionUsageDescription" = "在本机把你说的话转成文字。";
 "NSAppleEventsUsageDescription" = "用来调节系统音量。";
 P

@@ -20,7 +20,7 @@ final class Ear: @unchecked Sendable {
     /// The user's own words, which the recogniser should expect.
     var expected: [String] = [] { didSet { if expected != oldValue, let a = analyzer { Task { await self.hint(a) } } } }
     private func hint(_ a: SpeechAnalyzer) async {
-        let c = AnalysisContext(); c.contextualStrings[.general] = (Lang.current == .zh ? ["往下翻", "往上翻", "退下", "访达", "备忘录", "系统设置", "飞书", "微信", "抢红包", "让 Claude", "豆包"] : ["scroll down", "scroll up", "Ask Claude", "Tell Claude", "Tell Codex", "Claude Code", "Tell Grok Bot", "Grok Bot", "Ask Gemini", "Tell Gemini", "Write an email", "Write a reply", "Write a"]) + ["Codex", "ChatGPT", "Cursor", "Gemini", "Grok", "Kimi", "DeepSeek"] + expected
+        let c = AnalysisContext(); c.contextualStrings[.general] = (Lang.current == .zh ? ["往下翻", "往上翻", "退下", "访达", "备忘录", "系统设置", "飞书", "微信", "抢红包", "让 Claude", "让 Codex", "让 Antigravity", "反重力", "豆包"] : ["scroll down", "scroll up", "Ask Claude", "Tell Claude", "Tell Codex", "Claude Code", "Ask Antigravity", "Tell Antigravity", "Tell Grok Bot", "Grok Bot", "Ask Gemini", "Tell Gemini", "Write an email", "Write a reply", "Write a"]) + ["Codex", "Antigravity", "T3 Code", "ChatGPT", "Cursor", "Gemini", "Grok", "Kimi", "DeepSeek"] + expected
         try? await a.setContext(c)
     }
 

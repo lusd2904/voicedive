@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 import DiveCore
 
-/// Said wherever a permission or the key is asked for. Keep in step with the privacy section of the README.
-var notice: String { L("你说的话、屏幕上的文字和记忆文档，有时还有截图，会发给 OpenRouter 上的模型。录音不上传。", "What you say, the text on your screen and your memory document, and sometimes a screenshot, go to models on OpenRouter. Recordings are never uploaded.") }
+/// Said wherever a permission or the model connection is asked for.
+var notice: String { L("你说的话、屏幕上的文字和记忆文档，有时还有截图，会发给你配置的模型接口。录音不上传。", "What you say, the text on your screen and your memory document, and sometimes a screenshot, go to your configured model API. Recordings are never uploaded.") }
 
 /// What has to be in place before the first session, and how far the user has got.
 @MainActor final class Setup: ObservableObject {
@@ -28,9 +28,15 @@ struct Welcome: View {
     @ObservedObject var setup: Setup
     @ObservedObject var link: Link
     let agents: [(name: String, icon: NSImage)], example: () -> String, done: () -> Void, language: (Lang) -> Void
-    @State private var pasting = false
+    @State private var baseURL = ""
     @State private var key = ""
-    init(setup: Setup, link: Link, agents: [(name: String, icon: NSImage)], example: @escaping () -> String, language: @escaping (Lang) -> Void = { _ in }, done: @escaping () -> Void) { self.setup = setup; self.link = link; self.agents = agents; self.example = example; self.language = language; self.done = done }
+    @State private var skipValidation = false
+    @State private var showOAuth = false
+    init(setup: Setup, link: Link, agents: [(name: String, icon: NSImage)], example: @escaping () -> String, language: @escaping (Lang) -> Void = { _ in }, done: @escaping () -> Void) {
+        self.setup = setup; self.link = link; self.agents = agents; self.example = example; self.language = language; self.done = done
+        _baseURL = State(initialValue: link.currentBaseURL)
+        _key = State(initialValue: link.currentKey)
+    }
 
     var body: some View {
         ZStack {
@@ -103,35 +109,76 @@ struct Welcome: View {
 
     private var model: some View {
         VStack(spacing: 0) {
-            title(L("接上大脑", "Give it a brain"), L("听和看都在本机完成，想下一步怎么做要请教模型。\n用你自己的 OpenRouter 账号，按用量付费。", "Hearing and seeing happen on this Mac. Deciding what to do takes a model.\nUse your own OpenRouter account and pay for what you use."))
-            Spacer()
-            Wave(motion: link.step == .waiting || link.step == .checking ? .run : .calm, white: true).frame(width: 84, height: 84).shadow(color: .black.opacity(0.18), radius: 12, y: 6)
-            Spacer()
-            VStack(spacing: 14) {
+            title(L("接上大脑", "Give it a brain"), L("听和看都在本机完成，决策与对话发给你配置的 OpenAI 兼容接口。\n支持本地私有部署（无鉴权可留空密钥）或自建中转网关。", "Hearing and seeing happen on this Mac. Decisions and replies go to your configured OpenAI-compatible API.\nWorks with local keyless gateways or private proxies."))
+            Spacer(minLength: 10)
+            Wave(motion: link.step == .waiting || link.step == .checking ? .run : .calm, white: true).frame(width: 54, height: 54).shadow(color: .black.opacity(0.18), radius: 10, y: 5)
+            Spacer(minLength: 12)
+            VStack(spacing: 10) {
                 switch link.step {
-                case .done: Label(L("已连接 OpenRouter", "OpenRouter connected"), systemImage: "checkmark.circle.fill").font(.system(size: 18, weight: .semibold)).frame(height: 42); Button(L("换一个账号", "Use another account")) { link.start() }.buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(.white.opacity(0.7))
-                case .checking: Text(L("正在核对…", "Checking…")).font(.system(size: 15, weight: .medium)).frame(height: 42)
-                case .waiting: Text(L("请在浏览器里登录并授权，完成后会自动回来", "Sign in and approve in the browser. You’ll come back here by itself")).font(.system(size: 15, weight: .medium)).frame(height: 42); Button(L("取消", "Cancel")) { link.cancel() }.buttonStyle(Pill(quiet: true))
+                case .done:
+                    Label(L("已连接模型接口", "Model API connected"), systemImage: "checkmark.circle.fill").font(.system(size: 18, weight: .semibold))
+                    VStack(spacing: 4) {
+                        Text(link.currentBaseURL).font(.system(size: 13, weight: .medium, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                        Text(L("模式：\(link.currentMode.rawValue) · 模型：\(link.currentSlowModel) · \(link.hasKey ? "已存密钥" : "无密钥")", "Mode: \(link.currentMode.rawValue) · Model: \(link.currentSlowModel) · \(link.hasKey ? "Key saved" : "No key")"))
+                            .font(.system(size: 12)).foregroundStyle(.white.opacity(0.76)).lineLimit(1).truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.white.opacity(0.12), in: .rect(cornerRadius: 14))
+                    Button(L("修改接口配置", "Edit Endpoint Settings")) {
+                        baseURL = link.currentBaseURL; key = link.currentKey; showOAuth = false; link.edit()
+                    }.buttonStyle(Pill(quiet: true))
+                case .checking:
+                    Text(L("正在校验接口（GET /models）…", "Checking endpoint (GET /models)…")).font(.system(size: 15, weight: .medium)).frame(height: 42)
+                case .waiting:
+                    Text(L("请在浏览器里完成 OpenRouter 授权，完成后会自动回来", "Approve OpenRouter in the browser. You’ll return here automatically")).font(.system(size: 14, weight: .medium)).multilineTextAlignment(.center)
+                    Button(L("取消", "Cancel")) { link.cancel() }.buttonStyle(Pill(quiet: true))
                 default:
-                    if case .failed(let why) = link.step { Text(why).font(.system(size: 13, weight: .medium)).padding(.horizontal, 14).padding(.vertical, 8).background(.black.opacity(0.25), in: .capsule) }
-                    Button { link.start() } label: { Label(L("在浏览器里连接", "Connect in the Browser"), systemImage: "link") }.buttonStyle(Pill())
-                    if pasting {
-                        HStack(spacing: 8) {
-                            SecureField(L("粘贴密钥，sk-or-…", "Paste a key, sk-or-…"), text: $key).textFieldStyle(.plain).font(.system(size: 14)).padding(.horizontal, 14).frame(height: 36).background(.black.opacity(0.22), in: .capsule).onSubmit(keep)
-                            Button(L("保存", "Save"), action: keep).buttonStyle(Pill(quiet: true)).disabled(key.isEmpty)
-                        }.frame(width: 380)
-                    } else { Button(L("我已经有密钥", "I already have a key")) { withAnimation(.smooth(duration: 0.25)) { pasting = true } }.buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(.white.opacity(0.75)) }
+                    if case .failed(let why) = link.step {
+                        Text(why).font(.system(size: 12, weight: .medium)).multilineTextAlignment(.center)
+                            .padding(.horizontal, 14).padding(.vertical, 7).background(.black.opacity(0.28), in: .rect(cornerRadius: 12))
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            Text(L("接口地址", "Base URL")).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.8)).frame(width: 62, alignment: .trailing)
+                            TextField(Endpoint.defaultLocalBaseURL, text: $baseURL).textFieldStyle(.plain).font(.system(size: 13, design: .monospaced))
+                                .padding(.horizontal, 12).frame(height: 34).background(.black.opacity(0.24), in: .rect(cornerRadius: 10)).onSubmit(keep)
+                        }
+                        HStack(spacing: 10) {
+                            Text(L("API 密钥", "API Key")).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.8)).frame(width: 62, alignment: .trailing)
+                            SecureField(L("可选，本地无鉴权服务可留空", "Optional; leave blank for keyless local gateways"), text: $key).textFieldStyle(.plain).font(.system(size: 13))
+                                .padding(.horizontal, 12).frame(height: 34).background(.black.opacity(0.24), in: .rect(cornerRadius: 10)).onSubmit(keep)
+                        }
+                    }.frame(width: 440)
+                    HStack(spacing: 14) {
+                        Toggle(L("跳过校验", "Skip validation"), isOn: $skipValidation).toggleStyle(.checkbox).font(.system(size: 13)).foregroundStyle(.white.opacity(0.88))
+                        Spacer()
+                        Button(skipValidation ? L("直接保存", "Save") : L("验证并保存", "Verify & Save"), action: keep)
+                            .buttonStyle(Pill()).disabled(baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }.frame(width: 440).padding(.top, 2)
+                    VStack(spacing: 6) {
+                        Button {
+                            withAnimation(.smooth(duration: 0.2)) { showOAuth.toggle() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: showOAuth ? "chevron.down" : "chevron.right").font(.system(size: 10, weight: .semibold))
+                                Text(L("高级：使用 OpenRouter 浏览器授权", "Advanced: OpenRouter Browser OAuth"))
+                            }.font(.system(size: 12)).foregroundStyle(.white.opacity(0.65))
+                        }.buttonStyle(.plain)
+                        if showOAuth {
+                            Button { link.start() } label: { Label(L("在浏览器里连接 OpenRouter", "Connect OpenRouter in Browser"), systemImage: "link") }.buttonStyle(Pill(quiet: true))
+                        }
+                    }.padding(.top, 2)
                 }
-            }.frame(height: 128, alignment: .top)
-            Spacer()
-            privacy(notice + L("密钥只存进这台 Mac 的钥匙串。", " Your key stays in this Mac’s keychain."))
+            }.frame(minHeight: 170, alignment: .top)
+            Spacer(minLength: 8)
+            privacy(notice + L("密钥（如填写）仅存在本机钥匙串。", " Any API key stays in this Mac’s keychain."))
             next(ready: link.step == .done) { go(.ready) }
         }
     }
     private func privacy(_ s: String) -> some View {
-        Label { Text(s).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "lock.fill") }.font(.system(size: 12)).foregroundStyle(.white.opacity(0.72)).lineSpacing(2).multilineTextAlignment(.leading).padding(.bottom, 16)
+        Label { Text(s).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: "lock.fill") }.font(.system(size: 12)).foregroundStyle(.white.opacity(0.72)).lineSpacing(2).multilineTextAlignment(.leading).padding(.bottom, 12)
     }
-    private func keep() { link.paste(key); key = "" }
+    private func keep() { link.connect(baseURL: baseURL, apiKey: key, skipValidation: skipValidation) }
 
     private var ready: some View {
         VStack(spacing: 0) {
@@ -171,7 +218,7 @@ final class WelcomeWindow: NSWindow, NSWindowDelegate {
     }
     /// The AI apps on this Mac, each once: two agents can share an app. The best known come first.
     static func icons(_ a: Agent) -> [(name: String, icon: NSImage)] {
-        let first = ["Claude", "ChatGPT", "Cursor", "Gemini", "豆包", "Kimi"]; var seen = Set<String>()
+        let first = ["Antigravity", "Codex", "Claude", "T3 Code", "ChatGPT", "Cursor", "Gemini", "Grok", "豆包", "Kimi"]; var seen = Set<String>()
         return a.agents.sorted { (first.firstIndex(of: $0.name) ?? 99) < (first.firstIndex(of: $1.name) ?? 99) }.filter { seen.insert($0.url.path).inserted }.map { ($0.name, NSWorkspace.shared.icon(forFile: $0.url.path)) }
     }
     func windowWillClose(_ n: Notification) { closed() }

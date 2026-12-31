@@ -48,41 +48,60 @@ enum Permission: String, CaseIterable, Identifiable {
 }
 
 enum Keychain {
-    static let service = "VoiceDive", account = "openrouter"
-    private static var base: [CFString: Any] { [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account] }
+    static let service = "com.local.voicedive", defaultAccount = "api-key"
+    private static func base(_ account: String) -> [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account]
+    }
     /// Set for test runs, which get the key on standard input: an unsigned build reading the keychain makes macOS ask for the password every time.
     nonisolated(unsafe) static var given: String?
-    static func read() -> String? {
+    static func read(account: String = defaultAccount) -> String? {
         if let given { return given }
-        var q = base; q[kSecReturnData] = true
+        var q = base(account); q[kSecReturnData] = true
         var out: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
         return String(data: d, encoding: .utf8)
     }
-    @discardableResult static func write(_ s: String) -> Bool {
-        SecItemDelete(base as CFDictionary)
-        var q = base; q[kSecValueData] = Data(s.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+    static func delete(account: String = defaultAccount) {
+        if given != nil { given = ""; return }
+        SecItemDelete(base(account) as CFDictionary)
+    }
+    @discardableResult static func write(_ s: String, account: String = defaultAccount) -> Bool {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if given != nil { given = trimmed; return true }
+        SecItemDelete(base(account) as CFDictionary)
+        guard !trimmed.isEmpty else { return true }
+        var q = base(account); q[kSecValueData] = Data(trimmed.utf8)
         return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
     }
 }
 
-/// Global shortcut, Q + Space. macOS knows no such shortcut, so the app looks at Q and Space itself and leaves every other key alone.
-/// It has a thread of its own, so that a busy window never holds up anybody's typing, and it needs the accessibility permission.
+/// Global shortcut / push-to-talk handler. Supports Q+Space, ⌥+Space, ⌘⇧+Space, and Right ⌥ / Right ⌘ push-to-talk.
+/// Runs on its own thread so a busy window never holds up typing; requires Accessibility permission.
 final class Hotkey: @unchecked Sendable {
     /// On events that were kept back and are now handed on, so that they are not looked at twice.
     static let tag: Int64 = 0x564457
+    static var currentMode: HotkeyMode {
+        HotkeyMode(rawValue: UserDefaults.standard.string(forKey: "hotkeyMode") ?? "") ?? .qSpace
+    }
     private var chord = Chord(), kept: [CGEvent] = [], qCode: Int64 = -1   // only touched on the thread
+    private var pttDown = false, pttDirty = false
     private var tap: CFMachPort?, timer: CFRunLoopTimer?
     private let fire: () -> Void
-    init(_ f: @escaping () -> Void) {
-        fire = f
+    private let onPTT: ((Bool, Bool) -> Void)?   // (pressed, cancelledByOtherKey)
+
+    init(_ f: @escaping () -> Void, onPTT: ((Bool, Bool) -> Void)? = nil) {
+        fire = f; self.onPTT = onPTT
         let t = Thread { [self] in while true { if open() { CFRunLoopRun() }; Thread.sleep(forTimeInterval: 1) } }
         t.name = "shortcut"; t.qualityOfService = .userInteractive; t.start()
     }
 
     private func open() -> Bool {
         guard AXIsProcessTrusted() else { return false }
-        let what = CGEventMask(1 << CGEventType.keyDown.rawValue | 1 << CGEventType.keyUp.rawValue)
+        let what = CGEventMask(
+            1 << CGEventType.keyDown.rawValue
+            | 1 << CGEventType.keyUp.rawValue
+            | 1 << CGEventType.flagsChanged.rawValue
+        )
         guard let p = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: what, callback: { proxy, type, e, me in
             Unmanaged<Hotkey>.fromOpaque(me!).takeUnretainedValue().take(proxy, type, e) ? Unmanaged.passUnretained(e) : nil
         }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { Log.note("shortcut: macOS refused"); return false }
@@ -92,32 +111,77 @@ final class Hotkey: @unchecked Sendable {
         CFRunLoopAddTimer(loop, timer, .commonModes)
         // Without the permission the keyboard would be stuck behind this, so it steps aside and waits for it to come back.
         CFRunLoopAddTimer(loop, CFRunLoopTimerCreateWithHandler(nil, CFAbsoluteTimeGetCurrent() + 3, 3, 0, 0) { [self] t in if !AXIsProcessTrusted() { CFRunLoopTimerInvalidate(t); close() } }, .commonModes)
-        Log.note("shortcut ready"); return true
+        Log.note("shortcut ready (\(Self.currentMode.rawValue))"); return true
     }
     private func close() {
         if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
         if let timer { CFRunLoopTimerInvalidate(timer) }
-        tap = nil; timer = nil; chord = Chord(); kept = []; CFRunLoopStop(CFRunLoopGetCurrent()); Log.note("shortcut: permission withdrawn")
+        tap = nil; timer = nil; chord = Chord(); kept = []; pttDown = false; pttDirty = false; CFRunLoopStop(CFRunLoopGetCurrent()); Log.note("shortcut: permission withdrawn")
     }
 
     /// Whether the event goes on to the app it was meant for.
     private func take(_ proxy: CGEventTapProxy, _ type: CGEventType, _ e: CGEvent) -> Bool {
-        guard type == .keyDown || type == .keyUp else {   // macOS switches a tap off when it seems slow
-            follow(Chord.Verdict(release: true), nil); chord = Chord()
+        guard type == .keyDown || type == .keyUp || type == .flagsChanged else {   // macOS switches a tap off when it seems slow
+            follow(Chord.Verdict(release: true), nil); chord = Chord(); pttDown = false; pttDirty = false
             if let tap, AXIsProcessTrusted() { CGEvent.tapEnable(tap: tap, enable: true) }
             return true
         }
         if [Hands.tag, Self.tag].contains(e.getIntegerValueField(.eventSourceUserData)) { return true }
-        let code = e.getIntegerValueField(.keyboardEventKeycode), now = CACurrentMediaTime(), v: Chord.Verdict
-        if type == .keyUp { v = chord.lift(code == Int64(kVK_Space) ? .space : code == qCode ? .q : .other, at: now) }
-        else {
-            let plain = e.flags.isDisjoint(with: [.maskCommand, .maskAlternate, .maskControl, .maskShift, .maskSecondaryFn])
-            let k: Chord.Key = code == Int64(kVK_Space) ? .space : isQ(e, code) ? .q : .other
-            if k == .q { qCode = code }
-            v = chord.press(k, plain: plain, again: e.getIntegerValueField(.keyboardEventAutorepeat) != 0, at: now)
+
+        let mode = Self.currentMode
+        let code = e.getIntegerValueField(.keyboardEventKeycode)
+
+        if mode != .qSpace, !kept.isEmpty { follow(Chord.Verdict(release: true), proxy); chord = Chord() }
+
+        switch mode {
+        case .qSpace:
+            guard type == .keyDown || type == .keyUp else { return true }
+            let now = CACurrentMediaTime(), v: Chord.Verdict
+            if type == .keyUp { v = chord.lift(code == Int64(kVK_Space) ? .space : code == qCode ? .q : .other, at: now) }
+            else {
+                let plain = e.flags.isDisjoint(with: [.maskCommand, .maskAlternate, .maskControl, .maskShift, .maskSecondaryFn])
+                let k: Chord.Key = code == Int64(kVK_Space) ? .space : isQ(e, code) ? .q : .other
+                if k == .q { qCode = code }
+                v = chord.press(k, plain: plain, again: e.getIntegerValueField(.keyboardEventAutorepeat) != 0, at: now)
+            }
+            follow(v, proxy); if v.fate == .keep, let c = e.copy() { kept.append(c) }
+            wait(); return v.fate == .pass
+
+        case .optionSpace:
+            guard type == .keyDown, code == Int64(kVK_Space), e.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return true }
+            let mods = e.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
+            if mods == [.maskAlternate] { DispatchQueue.main.async(execute: fire); return false }
+            return true
+
+        case .cmdShiftSpace:
+            guard type == .keyDown, code == Int64(kVK_Space), e.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return true }
+            let mods = e.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift])
+            if mods == [.maskCommand, .maskShift] { DispatchQueue.main.async(execute: fire); return false }
+            return true
+
+        case .pttRightOption, .pttRightCommand:
+            let targetCode = Int64(mode == .pttRightOption ? kVK_RightOption : kVK_RightCommand)
+            let targetFlag: CGEventFlags = mode == .pttRightOption ? .maskAlternate : .maskCommand
+            if type == .keyDown, pttDown {
+                // User pressed a shortcut combo (e.g. Right Cmd + C); abort push-to-talk cleanly.
+                if !pttDirty {
+                    pttDirty = true
+                    if let cb = onPTT { DispatchQueue.main.async { cb(false, true) } }
+                }
+                return true
+            }
+            guard type == .flagsChanged, code == targetCode else { return true }
+            let pressed = e.flags.contains(targetFlag)
+            if pressed, !pttDown {
+                pttDown = true; pttDirty = false
+                if let cb = onPTT { DispatchQueue.main.async { cb(true, false) } }
+            } else if !pressed, pttDown {
+                let dirty = pttDirty
+                pttDown = false; pttDirty = false
+                if !dirty, let cb = onPTT { DispatchQueue.main.async { cb(false, false) } }
+            }
+            return true
         }
-        follow(v, proxy); if v.fate == .keep, let c = e.copy() { kept.append(c) }
-        wait(); return v.fate == .pass
     }
     /// The key that writes a Q, wherever this keyboard has it; on one without Latin letters, the key where it usually is.
     private func isQ(_ e: CGEvent, _ code: Int64) -> Bool {
@@ -141,18 +205,41 @@ final class AppIndex {
     private var byName: [String: URL] = [:]
     init() {
         let fm = FileManager.default
-        let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities", NSHomeDirectory() + "/Applications", "/System/Library/CoreServices/Finder.app/.."]
-        for d in dirs {
-            for f in (try? fm.contentsOfDirectory(atPath: d)) ?? [] where f.hasSuffix(".app") {
-                let u = URL(fileURLWithPath: d).appending(path: f).standardizedFileURL
-                let shown = fm.displayName(atPath: u.path).replacingOccurrences(of: ".app", with: "")
-                if d.hasSuffix("/.."), f != "Finder.app" { continue }
-                self.shown.append((shown, String(f.dropLast(4))))
-                for n in Set([shown, String(f.dropLast(4))] + Self.chinese(u)) { byName[Self.norm(n)] = u }
+        var seenURLs = Set<String>()
+        func addApp(at u: URL, name: String) {
+            let std = u.standardizedFileURL
+            guard seenURLs.insert(std.path).inserted else { return }
+            let shown = fm.displayName(atPath: std.path).replacingOccurrences(of: ".app", with: "")
+            let bare = String(name.dropLast(4))
+            self.shown.append((shown, bare))
+            for n in Set([shown, bare] + Self.chinese(std)) { byName[Self.norm(n)] = std }
+        }
+        func scan(_ dir: String, depth: Int, only: String? = nil) {
+            for f in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] {
+                if let only, f != only { continue }
+                guard !f.hasPrefix(".") else { continue }
+                let u = URL(fileURLWithPath: dir).appending(path: f)
+                if f.hasSuffix(".app") {
+                    addApp(at: u, name: f)
+                } else if depth > 0 {
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue {
+                        scan(u.path, depth: depth - 1)
+                    }
+                }
             }
         }
-        let alias = ["设置": "系统设置", "系统偏好设置": "系统设置", "chrome": "googlechrome", "谷歌浏览器": "googlechrome", "vscode": "visualstudiocode", "文件管理器": "访达", "finder": "访达", "safari": "safari浏览器", "wechat": "微信", "音乐": "音乐", "便签": "便笺", "settings": "systemsettings", "preferences": "systemsettings", "systempreferences": "systemsettings", "feishu": "lark", "飞书": "lark", "word": "microsoftword", "excel": "microsoftexcel", "powerpoint": "microsoftpowerpoint", "outlook": "microsoftoutlook", "teams": "microsoftteams", "edge": "microsoftedge", "appletv": "tv", "applemusic": "music", "itunes": "music"]
+        scan("/Applications", depth: 2)
+        scan("/System/Applications", depth: 1)
+        scan(NSHomeDirectory() + "/Applications", depth: 2)
+        scan("/System/Library/CoreServices/Finder.app/..", depth: 0, only: "Finder.app")
+        let alias = ["设置": "系统设置", "系统偏好设置": "系统设置", "chrome": "googlechrome", "谷歌浏览器": "googlechrome", "vscode": "visualstudiocode", "文件管理器": "访达", "finder": "访达", "safari": "safari浏览器", "wechat": "微信", "音乐": "音乐", "便签": "便笺", "settings": "systemsettings", "preferences": "systemsettings", "systempreferences": "systemsettings", "feishu": "lark", "飞书": "lark", "word": "microsoftword", "excel": "microsoftexcel", "powerpoint": "microsoftpowerpoint", "outlook": "microsoftoutlook", "teams": "microsoftteams", "edge": "microsoftedge", "appletv": "tv", "applemusic": "music", "itunes": "music", "反重力": "antigravity", "t3code": "t3code(nightly)", "t3": "t3code(nightly)"]
         for (a, b) in alias where byName[Self.norm(a)] == nil { if let u = byName[Self.norm(b)] { byName[Self.norm(a)] = u } }
+        for (name, ids) in Relay.bundles where byName[Self.norm(name)] == nil {
+            if let u = ids.lazy.compactMap({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }).first {
+                byName[Self.norm(name)] = u.standardizedFileURL
+            }
+        }
         if let u = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!) { for n in ["浏览器", "默认浏览器", "browser", "webbrowser"] { byName[n] = u } }
     }
     /// Chinese names from the app bundle itself, so they work whatever language this process runs in.
@@ -164,6 +251,16 @@ final class AppIndex {
         return out
     }
     static func norm(_ s: String) -> String { s.lowercased().filter { !$0.isWhitespace && $0 != "\u{200e}" } }
+    /// Installed apps with bundle IDs for the privacy blacklist picker.
+    var installedApps: [(name: String, bundleID: String)] {
+        var seen = Set<String>(), out: [(String, String)] = []
+        for u in Set(byName.values) {
+            guard let id = Bundle(url: u)?.bundleIdentifier, seen.insert(id).inserted else { continue }
+            let name = FileManager.default.displayName(atPath: u.path).replacingOccurrences(of: ".app", with: "")
+            out.append((name, id))
+        }
+        return out.sorted { $0.0.localizedCaseInsensitiveCompare($1.0) == .orderedAscending }
+    }
     func url(_ n: String) -> URL? { byName[Self.norm(n)] }
     func resolve(_ n: String) -> String? { url(n).map { L(FileManager.default.displayName(atPath: $0.path).replacingOccurrences(of: ".app", with: ""), $0.deletingPathExtension().lastPathComponent) } }
 }

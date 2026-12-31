@@ -28,26 +28,26 @@ import SwiftUI
         p.orderOut(nil); return good
     }
 
-    /// The browser sign-in without a browser: the right challenge, only our own answer accepted, and a made-up code refused by OpenRouter.
+    /// Checks manual endpoint validation/saving and local callback security without hitting external services.
     static func link() async -> Bool {
         var good = check("challenge", Link.challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")   // the example in RFC 7636
-        let l = Link(Brain()); var page: URL?
-        good = check("starts idle", l.step == .idle) && good
+        let l = Link(Brain())
+        l.edit()
+        l.connect(baseURL: "not-a-url", apiKey: "", skipValidation: true)
+        if case .failed = l.step { good = check("invalid url is rejected", true) && good } else { good = check("invalid url is rejected", false, "\(l.step)") }
+        l.connect(baseURL: "http://127.0.0.1:8000/v1", apiKey: "", skipValidation: true)
+        good = check("keyless skip-validation saves", l.step == .done && l.currentBaseURL == "http://127.0.0.1:8000/v1" && !l.hasKey) && good
+        l.edit()
+        var page: URL?
         l.start { page = $0 }
         for _ in 0..<50 where page == nil { try? await Task.sleep(for: .milliseconds(20)) }
-        guard let q = page.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }), let back = q.first(where: { $0.name == "callback_url" })?.value, let state = q.first(where: { $0.name == "state" })?.value else { return check("opens the page", false) }
-        good = check("waits for the browser", l.step == .waiting) && good
+        guard let q = page.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }), let back = q.first(where: { $0.name == "callback_url" })?.value else { return check("opens the page", false) }
+        good = check("waits for callback", l.step == .waiting) && good
         func get(_ s: String) async -> Int { ((try? await URLSession.shared.data(from: URL(string: s)!))?.1 as? HTTPURLResponse)?.statusCode ?? 0 }
         let a = await get("\(back)?code=x&state=wrong"), b = await get(back.replacingOccurrences(of: "/callback", with: "/favicon.ico"))
         good = check("strangers are turned away", a == 404 && b == 404 && l.step == .waiting, "\(a) \(b)") && good
-        let c = await get("\(back)?code=made-up&state=\(state)")
-        good = check("our own answer is taken", c == 200, "\(c)") && good
-        for _ in 0..<120 where l.step == .checking { try? await Task.sleep(for: .milliseconds(100)) }
-        if case .failed(let why) = l.step { good = check("a made-up code gives no key", true, why) && good } else { good = check("a made-up code gives no key", false, "\(l.step)") }
+        l.cancel(); good = check("can be cancelled", l.step == .done) && good
         good = check("the address is closed afterwards", await get(back) == 0) && good
-        l.paste("sk-or-made-up"); for _ in 0..<120 where l.step == .checking { try? await Task.sleep(for: .milliseconds(100)) }
-        if case .failed(let why) = l.step { good = check("a made-up key is refused", why.contains("不认"), why) && good } else { good = check("a made-up key is refused", false, "\(l.step)") }
-        l.start { _ in }; l.cancel(); good = check("can be cancelled", l.step == .idle) && good
         return good
     }
 

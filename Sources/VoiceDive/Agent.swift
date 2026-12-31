@@ -23,6 +23,8 @@ import DiveCore
     @Published var keyless = false  // no model connected: only the fixed phrases work
     @Published var deaf = false     // the microphone could not be opened, so typing is the way in
     @Published var hints = false    // the first few sessions suggest something to say
+    @Published var pushToTalkActive = false
+    private var pttReleaseTask: Task<Void, Never>?
     /// Agents on this Mac that can be spoken to, and a sentence that does it.
     lazy var agents = Relay.agents.compactMap { a in home(of: a.name).map { (name: a.name, url: $0) } }
     private func home(of agent: String) -> URL? { apps.url(agent) ?? Relay.bundles[agent]?.lazy.compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.first }
@@ -75,13 +77,50 @@ import DiveCore
 
     func toggle() { mode == .off ? begin() : end() }
 
-    func begin() {
+    /// Push-to-talk handler: hold key to speak (suppresses premature endpointer cutoffs), release to commit immediately.
+    func handlePushToTalk(pressed: Bool, cancelled: Bool) {
+        pttReleaseTask?.cancel(); pttReleaseTask = nil
+        if pressed {
+            mouth.stop()
+            pushToTalkActive = true
+            if mode == .off {
+                begin(quietStart: true)
+            } else {
+                if muted { muted = false }
+                ear.consume()
+                heard = ""; reply = L("松开即发送…", "Release to send…")
+            }
+            return
+        }
+        pushToTalkActive = false
+        if cancelled {
+            ear.consume(); heard = ""
+            if mode == .listening { reply = L("说吧，我在听", "Go ahead, I’m listening") }
+            return
+        }
+        guard mode != .off else { return }
+        // Brief 120ms grace window so the final syllable finishes streaming out of SpeechTranscriber, then commit immediately.
+        pttReleaseTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self, !self.pushToTalkActive else { return }
+            let raw = self.ear.heard.text
+            let cleaned = self.tidy(raw)
+            let text = self.carry + cleaned
+            guard !Reflex.normalize(text).isEmpty else {
+                if self.mode == .listening { self.reply = L("没听清，按住再说一遍", "Didn’t catch that, hold and try again") }
+                return
+            }
+            self.commit(text, 0.12, 0.12, "ptt")
+        }
+    }
+
+    func begin(quietStart: Bool = false) {
         guard mode == .off else { return }
         used = Usage(sessions: 1); ledger.add(used); counted = CACurrentMediaTime(); saved = CACurrentMediaTime()
         mode = .starting; reply = L("正在准备…", "Getting ready…"); heard = ""; deaf = false
         let nth = UserDefaults.standard.integer(forKey: "sessions"); if nth < 5 { UserDefaults.standard.set(nth + 1, forKey: "sessions") }; hints = nth < 5
         memory.changed = { [weak self] in self?.expectWords() }; memory.reload(); expectWords()
-        checkPermissions(); keyless = brain.key == nil
+        checkPermissions(); keyless = !brain.isReady
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated {
             guard let self else { return }
             self.checkPermissions(); if CACurrentMediaTime() - self.saved > 30 { self.enter(); self.keep(); self.saved = CACurrentMediaTime() }   // so that a crash costs half a minute at most
@@ -97,7 +136,10 @@ import DiveCore
             // Closed while still opening: end() ran before the microphone and the screen came on, so they go off here.
             if Task.isCancelled { ear.stop(); eyes.stop(); return }
             mode = .listening
-            if ok { reply = L("说吧，我在听", "Go ahead, I’m listening"); mouth.say(L("我在", "I’m here")) }
+            if ok {
+                if quietStart { reply = L("松开即发送…", "Release to send…") }
+                else { reply = L("说吧，我在听", "Go ahead, I’m listening"); mouth.say(L("我在", "I’m here")) }
+            }
             let t = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.poll() } }
             RunLoop.main.add(t, forMode: .common); tick = t
         }
@@ -233,16 +275,27 @@ import DiveCore
         resume(at: now)
         let text = carry + h.text
         heard = text
+        if pushToTalkActive { return }   // hold-to-talk waits until key release, never cutting mid-thought
         let phrase = carry.isEmpty && (Reflex.match(text, windows: eyes.state.windows, resolveApp: called) != nil || Reflex.isFiller(text))
         let known = aheadDone?.text == text ? aheadDone?.decision : nil, relayed = carry.isEmpty && passOn(text) != nil   // needs no model
+        let questionLike = Reflex.isQuestion(text)
+        let sameModelChatJSON = brain.decisionMode == .chatJSON && brain.fastModels == [brain.slowModel]
         // The slow brain gets a head start while we make sure the person is done; it is dropped if they go on.
-        if !phrase, !relayed, h.settled, silence >= 0.45, aheadTalk?.text != text, brain.key != nil, Endpointer.looksFinished(text) {
+        // Avoid doubling concurrent requests to the exact same model on non-question utterances.
+        if !phrase, !relayed, h.settled, silence >= 0.45, aheadTalk?.text != text, brain.isReady, Endpointer.looksFinished(text), (questionLike || !sameModelChatJSON) {
             aheadTalk?.talk.cancel(); aheadTalk = nil
-            if let k = known, case .act = k.choice, k.confidence >= threshold {} else { aheadTalk = (text, talk(text, [])) }
+            if !questionLike, let k = known, case .act = k.choice, k.confidence >= threshold {} else { aheadTalk = (text, talk(text, [])) }
         }
         switch ends.judge(text, stable: stable, silence: silence, phrase: phrase, finished: known?.finished) {
         case .wait: break
-        case .speculate: if !relayed { speculate(text) }
+        case .speculate:
+            if !relayed {
+                // In chat_json mode, avoid spamming cancellations while the user is still speaking (0.12s);
+                // wait for a brief genuine pause and skip speculation for pure questions (handled by aheadTalk).
+                if brain.decisionMode == .openrouter || (!questionLike && silence >= 0.35 && stable >= 0.35 && Endpointer.looksFinished(text)) {
+                    speculate(text)
+                }
+            }
         case .commit: commit(text, stable, silence, phrase ? "phrase" : known == nil ? "quiet" : "model")
         }
     }
@@ -264,9 +317,13 @@ import DiveCore
         committed = said != before || Reflex.isFiller(text) || Reflex.match(text) != nil ? nil : (text, CACurrentMediaTime(), said)
     }
 
-    private func ask(_ goal: String, _ history: [String] = []) -> DecisionRequest {
+    private func ask(_ goal: String, _ history: [String] = [], seed: UInt64? = nil) -> DecisionRequest {
         let s = eyes.state
-        return DecisionRequest(heard: goal, state: s, actions: Candidates.build(goal: goal, state: s, apps: Eyes.scopeFront ? [] : apps.names), history: history, before: before(goal), known: known(500), seed: UInt64(s.version + 1))
+        let isChatJSON = brain.decisionMode == .chatJSON
+        // Fewer candidates + stable seed preserve prompt-prefix KV cache on OpenAI-compatible gateways.
+        let limit = isChatJSON ? 35 : 60
+        let chosenSeed = seed ?? (isChatJSON ? 1 : UInt64(s.version + 1))
+        return DecisionRequest(heard: goal, state: s, actions: Candidates.build(goal: goal, state: s, apps: Eyes.scopeFront ? [] : apps.names, limit: limit), history: history, before: before(goal), known: known(500), seed: chosenSeed)
     }
     /// The newest remembered things that fit in `max` characters.
     private func known(_ max: Int) -> [String] {
@@ -284,7 +341,10 @@ import DiveCore
 
     /// Asks the fast brain before the sentence is confirmed over, to hide the network delay behind the pause.
     private func speculate(_ text: String) {
-        guard brain.key != nil, ahead?.text != text else { return }
+        let norm = Reflex.normalize(text)
+        guard brain.isReady, !norm.isEmpty else { return }
+        if let prev = ahead, Reflex.normalize(prev.text) == norm { return }
+        if let done = aheadDone, Reflex.normalize(done.text) == norm { return }
         ahead?.work.cancel()
         let q = ask(text), w = Task { await brain.decide(q) }
         ahead = (text, eyes.state.version, w)
@@ -296,9 +356,14 @@ import DiveCore
     /// Every sentence is meant for the app: it is always acknowledged and always acted on or answered.
     func submit(_ text: String, spoken: Bool = false) {
         memory.reload()
-        // First of all, because the message may sound like something for this app: "让 Claude 反应快一点".
-        if let m = passOn(tidy(text)) { heard = tidy(text); relay(m); return }
-        if let (a, b) = Notebook.different(tidy(text)), let x = called(a), let y = called(b), x != y { heard = tidy(text); finish(memory.edit { $0.keepApart(x, y) } ? L("记住了，\(x) 和 \(y) 是两个应用", "Got it: \(x) and \(y) are two different apps") : L("这条没记下来", "I could not note that down")); return }
+        let tidied = tidy(text)
+        // 1. User-defined custom voice workflow macros (zero model latency, works offline too).
+        if let macro = VoiceMacro.match(tidied, in: MacroStore.shared.macros) { heard = tidied; runMacro(macro); return }
+        // 2. Background local-CLI agent query with spoken summary (no window switching).
+        if let bg = BackgroundQuery.match(tidied) { heard = tidied; runBackgroundQuery(bg); return }
+        // 3. Direct relay to another AI agent window: "让 Claude / Codex / Antigravity …".
+        if let m = passOn(tidied) { heard = tidied; relay(m); return }
+        if let (a, b) = Notebook.different(tidied), let x = called(a), let y = called(b), x != y { heard = tidied; finish(memory.edit { $0.keepApart(x, y) } ? L("记住了，\(x) 和 \(y) 是两个应用", "Got it: \(x) and \(y) are two different apps") : L("这条没记下来", "I could not note that down")); return }
         if let w = Notebook.taught(text) { heard = text; learn(w); return }
         if RedPacket.isAsked(text) { heard = text; openPacket(); return }
         if let a = Notebook.ackTaught(text, now: memory.book.ack) { heard = text; answer(with: a); return }
@@ -308,30 +373,54 @@ import DiveCore
             finish(memory.edit { $0.wait(s) } ? (p > 0 ? L("好，我等你说完", "OK, I’ll let you finish") : L("好，我快一点", "OK, I’ll be quicker")) : L("没改成", "I could not change that")); return
         }
         if let w = memory.book.namedToForget(text) { heard = text; finish(memory.edit { $0.forget("\(w.heard) = \(w.means)") != nil } ? L("忘掉了：\(w.heard)", "Forgotten: \(w.heard)") : L("没忘成，再说一遍", "That didn’t work. Say it again")); return }
-        let text = tidy(text)
+        let text = tidied
         heard = text
         if ["打开记忆文档", "打开你的记忆", "看看你的记忆", "打开记忆", "openthememorydocument", "openyourmemory", "showmeyourmemory", "openmemory"].contains(Reflex.normalize(text)) { memory.open(); finish(L("记忆在这里", "Here is my memory")); return }
+        if ["清空剪贴板", "清掉剪贴板", "clearclipboard"].contains(Reflex.normalize(text)) { NSPasteboard.general.clearContents(); finish(L("剪贴板已清空", "Clipboard cleared")); return }
         if Reflex.isFiller(text) { if task == nil { reply = L("我在，你说", "I’m here, go on") }; return }
         if let r = Reflex.match(text, windows: eyes.state.windows, resolveApp: called) {
             switch r.command {
             case .confirm where answer == nil && before(text).isEmpty: finish(L("我在，要做什么？", "I’m here. What shall I do?")); return
             case .confirm where answer == nil, .resume where lastGoal == nil, .again where lastAction == nil: break   // nothing to apply it to: let the model work out what it refers to
-            default: return reflex(r.command)
+            default:
+                MetricsStore.shared.record(MetricEntry(utterance: text, route: "reflex", model: "local", totalMs: 1, ok: true))
+                return reflex(r.command)
             }
         }
-        guard brain.key != nil else { finish(L("还没连接模型，只听得懂固定口令", "No model connected, so only fixed phrases work")); return }
-        let early = ahead?.text == text ? ahead : nil, known = aheadDone?.text == text ? aheadDone?.decision : nil
-        let begun = aheadTalk?.text == text ? aheadTalk?.talk : nil
+        guard brain.isReady else {
+            finish(brain.offlineOnly ? L("当前为纯离线模式，仅支持固定口令、语音宏和本机转告", "Offline mode: only fixed phrases, macros and local relay work") : L("还没连接模型，只听得懂固定口令", "No model connected, so only fixed phrases work"))
+            return
+        }
+        // 4. High-frequency direct selection / clipboard transform (polish, translate, summarize).
+        if let qe = QuickEdit.match(text) { runQuickEdit(qe); return }
+        let normText = Reflex.normalize(text)
+        let early = ahead.flatMap { Reflex.normalize($0.text) == normText ? $0 : nil }
+        let known = aheadDone.flatMap { Reflex.normalize($0.text) == normText ? $0.decision : nil }
+        let begun = aheadTalk.flatMap { Reflex.normalize($0.text) == normText ? $0.talk : nil }
         if begun == nil { aheadTalk?.talk.cancel() }
+        if early == nil { ahead?.work.cancel() }
         ahead = nil; aheadDone = nil; aheadTalk = nil; acted = false; closed = false; acked = false
         hands.stop(); task?.cancel(); settle(false)   // a new sentence always replaces the old one
         goal = text; turns = turns.suffix(5) + [Turn(heard: text)]
         mode = .thinking; justTyped = false; reply = "…"
-        if !Reflex.isQuestion(text) { acknowledge() }   // a question gets its answer and nothing before it
-        // Unless the answer is already known, the slow brain starts now as well, so a sentence the fast brain cannot settle loses no time.
+        let isQuestion = Reflex.isQuestion(text)
+        if !isQuestion { acknowledge() }   // a question gets its answer and nothing before it
+        // Unless the answer is already known, start the slow brain in parallel when it uses a different model
+        // (or immediately for questions, which skip the fast brain in chat_json mode).
+        let sameModelChatJSON = brain.decisionMode == .chatJSON && brain.fastModels == [brain.slowModel]
         var spare: Brain.Talk?
-        if let k = known, case .act = k.choice, k.confidence >= threshold { begun?.cancel() } else { spare = begun ?? talk(text, []) }
-        task = Task { await run(text, early?.work, spare) }
+        if isQuestion && brain.decisionMode == .chatJSON {
+            early?.work.cancel()
+            spare = begun ?? talk(text, [])
+            task = Task { await run(text, nil, spare, directSlow: true) }
+        } else {
+            if let k = known, case .act = k.choice, k.confidence >= threshold {
+                begun?.cancel()
+            } else if begun != nil || !sameModelChatJSON {
+                spare = begun ?? talk(text, [])
+            }
+            task = Task { await run(text, early?.work, spare, directSlow: false) }
+        }
     }
     /// Confirms by using the new words straight away.
     private func answer(with a: String) { finish(memory.edit { $0.answer(with: a) } ? a : L("这句太长，应声要十二个字以内", "That is too long. Up to 30 characters, please")) }
@@ -414,7 +503,145 @@ import DiveCore
         goal = heard; acted = false; justTyped = false; turns = turns.suffix(5) + [Turn(heard: heard)]; acknowledge()
         task = Task {
             mode = .acting; reply = L("转告 \(who)…", "Telling \(who)…")
-            if await deliver(m, who) { finish(L("跟 \(who) 说了", "Told \(who)")); Log.note("relayed in \(Int((CACurrentMediaTime() - c) * 1000)) ms") }
+            let ok = await deliver(m, who)
+            if ok { finish(L("跟 \(who) 说了", "Told \(who)")); Log.note("relayed in \(Int((CACurrentMediaTime() - c) * 1000)) ms") }
+            MetricsStore.shared.record(MetricEntry(utterance: goal, route: "relay", model: who, totalMs: Int((CACurrentMediaTime() - c) * 1000), ok: ok))
+            if !Task.isCancelled { mode = .listening; task = nil }
+        }
+    }
+
+    // MARK: custom macros, background CLI agents & quick clipboard/selection edits
+
+    private func runMacro(_ macro: VoiceMacro) {
+        ahead?.work.cancel(); ahead = nil; aheadDone = nil; aheadTalk?.talk.cancel(); aheadTalk = nil
+        hands.stop(); task?.cancel(); settle(false)
+        let t0 = CACurrentMediaTime()
+        goal = heard; acted = false; justTyped = false; turns = turns.suffix(5) + [Turn(heard: heard)]; acknowledge()
+        task = Task {
+            mode = .acting; reply = L("执行：\(macro.name)…", "Running \(macro.name)…")
+            var ok = true
+            var stdout = ""
+            switch macro.kind {
+            case .openApps:
+                let list = macro.payload.components(separatedBy: CharacterSet(charactersIn: ",，;\n"))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                for appName in list {
+                    guard !Task.isCancelled else { ok = false; break }
+                    if let resolved = called(appName) {
+                        _ = await act(.openApp(resolved), said: true, risk: 0)
+                    }
+                }
+            case .shortcut:
+                let res = await Self.runCommand("/usr/bin/shortcuts", args: ["run", macro.payload.trimmingCharacters(in: .whitespacesAndNewlines)])
+                ok = res.ok; stdout = res.output
+            case .shell:
+                let res = await Self.runCommand("/bin/zsh", args: ["-lc", macro.payload])
+                ok = res.ok; stdout = res.output
+            }
+            if !Task.isCancelled {
+                if macro.speakOutput, !stdout.isEmpty {
+                    finish(String(stdout.prefix(240)))
+                } else if !macro.reply.isEmpty {
+                    finish(ok ? macro.reply : L("宏执行失败：\(macro.name)", "Macro failed: \(macro.name)"))
+                } else {
+                    finish(ok ? L("已执行 \(macro.name)", "Ran \(macro.name)") : L("执行失败：\(macro.name)", "Failed: \(macro.name)"))
+                }
+                MetricsStore.shared.record(MetricEntry(utterance: goal, route: "macro", model: macro.name, totalMs: Int((CACurrentMediaTime() - t0) * 1000), ok: ok))
+                mode = .listening; task = nil
+            }
+        }
+    }
+
+    private static func runCommand(_ exe: String, args: [String]) async -> (ok: Bool, output: String) {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: exe)
+                p.arguments = args
+                let pipe = Pipe()
+                p.standardOutput = pipe; p.standardError = pipe; p.standardInput = FileHandle.nullDevice
+                do {
+                    try p.run()
+                    let timer = DispatchSource.makeTimerSource(queue: .global())
+                    timer.schedule(deadline: .now() + 30)
+                    timer.setEventHandler { if p.isRunning { p.terminate() } }
+                    timer.resume()
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    p.waitUntilExit()
+                    timer.cancel()
+                    let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                    cont.resume(returning: (p.terminationStatus == 0, text))
+                } catch {
+                    cont.resume(returning: (false, error.localizedDescription))
+                }
+            }
+        }
+    }
+
+    private func runBackgroundQuery(_ query: BackgroundQuery) {
+        ahead?.work.cancel(); ahead = nil; aheadDone = nil; aheadTalk?.talk.cancel(); aheadTalk = nil
+        hands.stop(); task?.cancel(); settle(false)
+        let t0 = CACurrentMediaTime()
+        goal = heard; acted = false; justTyped = false; turns = turns.suffix(5) + [Turn(heard: heard)]
+        task = Task {
+            mode = .thinking; reply = L("正在后台请 \(query.displayName) 查询…", "Asking \(query.displayName) in background…")
+            let res = await LocalAgentRunner.run(query)
+            if !Task.isCancelled {
+                finish(res.text)
+                MetricsStore.shared.record(MetricEntry(utterance: goal, route: "bg-agent", model: query.displayName, totalMs: Int((CACurrentMediaTime() - t0) * 1000), ok: res.ok))
+                mode = .listening; task = nil
+            }
+        }
+    }
+
+    private func runQuickEdit(_ qe: QuickEdit) {
+        ahead?.work.cancel(); ahead = nil; aheadDone = nil; aheadTalk?.talk.cancel(); aheadTalk = nil
+        hands.stop(); task?.cancel(); settle(false)
+        let t0 = CACurrentMediaTime(), tok0 = brain.used.tokens
+        goal = heard; acted = false; justTyped = false; turns = turns.suffix(5) + [Turn(heard: heard)]; acknowledge()
+        task = Task {
+            mode = .thinking; reply = L("正在处理文字…", "Processing text…")
+            let pb = NSPasteboard.general
+            let sourceText: String?
+            if qe.source == .selection {
+                let prevCount = pb.changeCount
+                _ = await act(.key(KeyCombo("c", ["cmd"])), said: true, risk: 0)
+                try? await Task.sleep(for: .milliseconds(160))
+                sourceText = pb.changeCount != prevCount ? pb.string(forType: .string) : pb.string(forType: .string)
+            } else {
+                sourceText = pb.string(forType: .string)
+            }
+            guard let text = sourceText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+                if !Task.isCancelled {
+                    finish(qe.source == .selection ? L("没有读到选中的文字，请先选中一段内容", "No selected text found") : L("剪贴板里现在没有文字", "Clipboard has no text"))
+                    mode = .listening; task = nil
+                }
+                return
+            }
+            let sys = qe.output == .replace
+                ? L("你是文字编辑助手。严格按用户指令处理下方原文，只输出最终可直接替换原文的结果文本，不要输出解释、前缀或引号。", "Text editor. Transform the text as instructed and output ONLY the replacement text with no commentary.")
+                : L("你是文字助手。按用户指令简洁回答或处理下方文本，适合直接朗读或复制到剪贴板，不要多余开场白。", "Text assistant. Respond concisely without preamble.")
+            do {
+                let out = try await brain.complete(system: sys, user: L("指令：\(qe.instruction)\n\n原文：\n\(text)", "Instruction: \(qe.instruction)\n\nText:\n\(text)"))
+                guard !Task.isCancelled, !out.isEmpty else { return }
+                switch qe.output {
+                case .replace:
+                    pb.clearContents(); pb.setString(out, forType: .string)
+                    _ = await act(.key(KeyCombo("v", ["cmd"])), said: true, risk: 0)
+                    finish(L("已经替换好了", "Replaced"))
+                case .copyAndSpeak:
+                    pb.clearContents(); pb.setString(out, forType: .string)
+                    finish(L("已复制到剪贴板：\(out.prefix(120))", "Copied to clipboard: \(out.prefix(120))"))
+                case .speak:
+                    finish(String(out.prefix(320)))
+                }
+                MetricsStore.shared.record(MetricEntry(utterance: goal, route: "quick-edit", model: brain.slowModel, firstTokenMs: brain.lastSlowFirstTokenMs, totalMs: Int((CACurrentMediaTime() - t0) * 1000), tokens: max(0, brain.used.tokens - tok0), ok: true))
+            } catch {
+                if !Task.isCancelled {
+                    finish(L("处理失败：\(error.localizedDescription)", "Failed: \(error.localizedDescription)"))
+                    MetricsStore.shared.record(MetricEntry(utterance: goal, route: "quick-edit", model: brain.slowModel, totalMs: Int((CACurrentMediaTime() - t0) * 1000), ok: false))
+                }
+            }
             if !Task.isCancelled { mode = .listening; task = nil }
         }
     }
@@ -594,11 +821,24 @@ import DiveCore
 
     private func finish(_ s: String, speak: Bool = true) { reply = s; record(s); if speak { closed = true; mouth.say(s) } }
 
-    private func run(_ goal: String, _ early: Task<Decision?, Never>?, _ spare: Brain.Talk?) async {
-        let t0 = CACurrentMediaTime(); steps = 0
+    private func run(_ goal: String, _ early: Task<Decision?, Never>?, _ spare: Brain.Talk?, directSlow: Bool = false) async {
+        let t0 = CACurrentMediaTime(), tok0 = brain.used.tokens; steps = 0
         defer { spare?.cancel(); if !Task.isCancelled { mode = .listening; task = nil } }
-        // Talk about the memory itself has nothing to do with the screen, so it skips the fast brain.
-        let ok = Notebook.isDirect(goal) ? await respond(goal, [], spare, 0) : await pursue(goal, first: await early?.value, depth: 0, t0: t0, spare: spare)
+        // Memory talk and pure questions (in chat_json mode) go straight to the streaming slow brain.
+        let ok = (directSlow || Notebook.isDirect(goal)) ? await respond(goal, [], spare, 0) : await pursue(goal, first: await early?.value, depth: 0, t0: t0, spare: spare)
+        if !Task.isCancelled {
+            let route = directSlow ? "slow" : (steps > 0 ? "fast+act" : "fast->slow")
+            MetricsStore.shared.record(MetricEntry(
+                utterance: goal,
+                route: route,
+                model: brain.lastModel.isEmpty ? brain.slowModel : brain.lastModel,
+                fastMs: directSlow ? nil : brain.lastFastMs,
+                firstTokenMs: brain.lastSlowFirstTokenMs,
+                totalMs: Int((CACurrentMediaTime() - t0) * 1000),
+                tokens: max(0, brain.used.tokens - tok0),
+                ok: ok
+            ))
+        }
         // Every request ends with a word about what came of it.
         if !Task.isCancelled, !closed { finish(ok ? (steps > 0 ? lastAction?.outcome : nil) ?? L("办好了", "Done") : L("这句没办成，换个说法再说一遍", "That didn’t work. Try saying it another way")) }
     }
@@ -609,7 +849,11 @@ import DiveCore
         var history: [String] = [], done: [Action] = [], d = first, unsure = 0, dead = 0
         for step in 0..<12 {
             if Task.isCancelled { return false }
-            if d == nil { mode = .thinking; d = await brain.decide(ask(goal, history)) }
+            if d == nil {
+                mode = .thinking
+                let seed: UInt64? = unsure > 0 ? UInt64(eyes.state.version + 1 + unsure) : nil
+                d = await brain.decide(ask(goal, history, seed: seed))
+            }
             guard !Task.isCancelled else { return false }
             guard let c = d else {
                 if depth == 0 { return await respond(goal, history, spare, depth) }

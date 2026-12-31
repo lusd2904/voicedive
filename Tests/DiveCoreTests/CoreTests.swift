@@ -548,3 +548,196 @@ private func item(_ kind: String, _ name: String, secure: Bool = false) -> Scree
         #expect(left.count == 1 && left[0].hasPrefix("usage.damaged-"))   // kept, not lost
     }
 }
+
+@Suite struct ChatJSONAndEndpointTests {
+    var state: ScreenState {
+        var s = ScreenState(); s.app = "微信"
+        s.items = [item("按钮", "发送"), item("标签", "通讯录"), item("按钮", "普通按钮")]
+        return s
+    }
+
+    @Test func chatJSONRequestBodyFormat() throws {
+        let acts = Candidates.build(goal: "看看通讯录", state: state)
+        let req = DecisionRequest(heard: "看看通讯录", state: state, actions: acts)
+
+        // Default non-OpenAI-specific OpenAI-compatible payload omits OpenRouter-only fields
+        let standard = try #require(JSONSerialization.jsonObject(with: req.chatJSONBody(model: "local-qwen")) as? [String: Any])
+        #expect(standard["model"] as? String == "local-qwen")
+        #expect(standard["stream"] as? Bool == false)
+        #expect((standard["response_format"] as? [String: String])?["type"] == "json_object")
+        #expect(standard["reasoning"] == nil && standard["usage"] == nil)
+        let messages = try #require(standard["messages"] as? [[String: String]])
+        #expect(messages.count == 2 && messages[0]["role"] == "system" && messages[1]["role"] == "user")
+        #expect(messages[1]["content"]?.contains("看看通讯录") == true)
+
+        // Without response_format fallback
+        let noRF = try #require(JSONSerialization.jsonObject(with: req.chatJSONBody(model: "local-qwen", useResponseFormat: false)) as? [String: Any])
+        #expect(noRF["response_format"] == nil)
+
+        // OpenRouter conditional fields
+        let orPayload = try #require(JSONSerialization.jsonObject(with: req.chatJSONBody(model: "a/b", includeOpenRouterFields: true)) as? [String: Any])
+        #expect((orPayload["reasoning"] as? [String: Bool])?["enabled"] == false)
+        #expect((orPayload["usage"] as? [String: Bool])?["include"] == true)
+
+        // English mode leaves no Chinese text in chat_json request body
+        Lang.$forced.withValue(.en) {
+            var enState = ScreenState(); enState.app = "Mail"; enState.items = [item("按钮", "Reply")]
+            let enReq = DecisionRequest(heard: "Reply", state: enState, actions: Candidates.build(goal: "Reply", state: enState))
+            let raw = String(decoding: enReq.chatJSONBody(model: "gpt-4o-mini"), as: UTF8.self)
+            #expect(!raw.isEastAsian)
+        }
+    }
+
+    @Test func parsesStandardOpenAIChatCompletionAndBareJSON() throws {
+        let acts = Candidates.build(goal: "通讯录", state: state)
+        let req = DecisionRequest(heard: "通讯录", state: state, actions: acts)
+        let id = try #require(req.actions.first { $0.value.summary == "点标签 通讯录" }?.key)
+
+        // 1. Standard /chat/completions envelope
+        let envelope: [String: Any] = [
+            "id": "chatcmpl-1",
+            "choices": [[
+                "index": 0,
+                "message": [
+                    "role": "assistant",
+                    "content": "{\"next\":{\"choice\":\"\(id)\",\"confidence\":0.95},\"risky\":0.0,\"finished\":1.0,\"single\":1.0}",
+                ],
+            ]],
+            "usage": ["prompt_tokens": 210, "completion_tokens": 24, "total_tokens": 234],
+        ]
+        let envData = try JSONSerialization.data(withJSONObject: envelope)
+        let d1 = try #require(Decision(chatJSONData: envData, actions: req.actions))
+        #expect(d1.confidence == 0.95 && d1.risky == 0.0 && d1.finished == 1.0 && d1.single == 1.0)
+        #expect(d1.usage == Usage(tokens: 234))
+        guard case .act(.click(let clicked)) = d1.choice else { Issue.record("expected click action"); return }
+        #expect(clicked.name == "通讯录")
+
+        // 2. Bare JSON payload directly
+        let bare = #"{"next":{"choice":"\#(id)","confidence":0.88},"risky":0.1,"finished":0.9,"single":0.7}"#
+        let d2 = try #require(Decision(chatJSONData: Data(bare.utf8), actions: req.actions))
+        #expect(d2.confidence == 0.88 && d2.risky == 0.1 && d2.finished == 0.9 && d2.single == 0.7)
+        #expect(d2.choice == d1.choice)
+    }
+
+    @Test func parsesFencedThinkAndExitIDsAndRejectsUnknownIDs() throws {
+        let acts = Candidates.build(goal: "发消息", state: state)
+        let req = DecisionRequest(heard: "发消息", state: state, actions: acts)
+        let sendID = try #require(req.actions.first { $0.value.summary == "点按钮 发送" }?.key)
+        let normalID = try #require(req.actions.first { $0.value.summary == "点按钮 普通按钮" }?.key)
+
+        // Markdown fence + <think> block + clamped score + model risk integration with Gate
+        let content = """
+        <think>用户在点击按钮，注意是否有风险 {内部注释}</think>
+        ```json
+        {"next":{"choice":"\(normalID)","confidence":1.4},"risky":0.85,"finished":1,"single":0.0}
+        ```
+        """
+        let wrapped = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": content]]]])
+        let d = try #require(Decision(chatJSONData: wrapped, actions: req.actions))
+        #expect(d.confidence == 1.0 && d.risky == 0.85 && d.finished == 1.0 && d.single == 0.0)
+        guard case .act(let normalAct) = d.choice else { Issue.record("expected act"); return }
+        // Gate still requires confirmation when modelRisk >= 0.7 even for an ordinary button
+        #expect(Gate.check(normalAct, bundleID: "x", modelRisk: d.risky) == .confirm("点按钮 普通按钮"))
+
+        // Risky button stays gated even if model returns risky=0.0
+        let lowRiskSend = Data(#"{"next":{"choice":"\#(sendID)","confidence":0.99},"risky":0.0,"finished":1.0,"single":1.0}"#.utf8)
+        let dSend = try #require(Decision(chatJSONData: lowRiskSend, actions: req.actions))
+        guard case .act(let sendAct) = dSend.choice else { Issue.record("expected send act"); return }
+        #expect(Gate.check(sendAct, bundleID: "x", modelRisk: dSend.risky) == .confirm("点按钮 发送"))
+
+        // Exit IDs
+        let exits: [(String, Decision.Choice)] = [("done", .done), ("answer", .answer), ("write", .write), ("plan", .plan), ("look", .look)]
+        for (eid, expected) in exits {
+            let j = Data(#"{"next":{"choice":"\#(eid)","confidence":0.9},"risky":0,"finished":1,"single":0}"#.utf8)
+            #expect(Decision(chatJSONData: j, actions: req.actions)?.choice == expected)
+        }
+
+        // Unknown / hallucinated action ID must be rejected
+        let badID = Data(#"{"next":{"choice":"c999","confidence":0.99},"risky":0,"finished":1,"single":1}"#.utf8)
+        #expect(Decision(chatJSONData: badID, actions: req.actions) == nil)
+        #expect(Decision(chatJSONData: Data("not json".utf8), actions: req.actions) == nil)
+    }
+
+    @Test func endpointNormalizationAndClassification() throws {
+        let local = try #require(Endpoint.normalize("  http://127.0.0.1:8000/v1/// "))
+        #expect(local.absoluteString == "http://127.0.0.1:8000/v1")
+        #expect(Endpoint.url(base: local, path: "chat/completions").absoluteString == "http://127.0.0.1:8000/v1/chat/completions")
+        #expect(Endpoint.url(base: local, path: "/models").absoluteString == "http://127.0.0.1:8000/v1/models")
+        #expect(Endpoint.isLoopback(local) && Endpoint.isPrivateNetwork(local) && !Endpoint.isOpenRouter(local))
+
+        let lan = try #require(Endpoint.normalize("http://192.168.1.50:11434/v1"))
+        #expect(!Endpoint.isLoopback(lan) && Endpoint.isPrivateNetwork(lan) && !Endpoint.isOpenRouter(lan))
+
+        let or = try #require(Endpoint.normalize("https://openrouter.ai/api/v1/"))
+        #expect(Endpoint.isOpenRouter(or) && !Endpoint.isPrivateNetwork(or))
+
+        let proxy = try #require(Endpoint.normalize("https://api.my-proxy.example/v1"))
+        #expect(!Endpoint.isOpenRouter(proxy) && !Endpoint.isPrivateNetwork(proxy))
+
+        #expect(Endpoint.normalize("ftp://example.com") == nil)
+        #expect(Endpoint.normalize("not a url") == nil)
+
+        #expect(DecisionMode(parsing: "openrouter") == .openrouter)
+        #expect(DecisionMode(parsing: "chat_json") == .chatJSON)
+        #expect(DecisionMode(parsing: "unknown") == nil)
+        #expect(Endpoint.parseModelList("qwen2.5-7b, llama3.2 ; glm-4") == ["qwen2.5-7b", "llama3.2", "glm-4"])
+    }
+
+    @Test func localAgentsRelaySupport() {
+        #expect(Relay.match("让 Antigravity 帮我看看日志", front: false) == .init("Antigravity", "帮我看看日志"))
+        #expect(Relay.match("让反重力把测试跑一遍", front: false) == .init("Antigravity", "把测试跑一遍"))
+        #expect(Relay.match("告诉 Antigravity IDE 检查一下构建", front: false) == .init("Antigravity IDE", "检查一下构建"))
+        #expect(Relay.match("让 T3 Code 继续执行", front: false) == .init("T3 Code", "继续执行"))
+        #expect(Relay.match("Tell Antigravity to run the tests.", front: false) == .init("Antigravity", "run the tests."))
+        #expect(Relay.match("Tell Antigrav to check the diff", front: false) == .init("Antigravity", "check the diff"))
+        #expect(Relay.isAgent(app: "Unknown", title: "", bundleID: "com.google.antigravity"))
+        #expect(Relay.isAgent(app: "Unknown", title: "", bundleID: "com.t3tools.t3code"))
+        #expect(Relay.isAgent(app: "Unknown", title: "", bundleID: "com.openai.codex"))
+    }
+
+    @Test func thinkingModeAndExtendedFeatures() throws {
+        // ThinkingMode extra fields
+        let acts = Candidates.build(goal: "通讯录", state: state)
+        let req = DecisionRequest(heard: "通讯录", state: state, actions: acts)
+        let bodyOff = try #require(JSONSerialization.jsonObject(with: req.chatJSONBody(model: "deepseek-v4.1-flash", thinkingMode: .disableThinking)) as? [String: Any])
+        #expect(bodyOff["enable_thinking"] as? Bool == false && bodyOff["reasoning"] == nil)
+        let bodyNone = try #require(JSONSerialization.jsonObject(with: req.chatJSONBody(model: "gpt-5-mini", thinkingMode: .reasoningNone)) as? [String: Any])
+        #expect(bodyNone["reasoning_effort"] as? String == "none")
+
+        // VoiceMacro matching
+        let macros = [
+            VoiceMacro(name: "工作模式", triggers: "开始开发, 进入工作模式", kind: .openApps, payload: "Cursor, 终端"),
+            VoiceMacro(name: "查负载", triggers: "看看电脑状态", kind: .shell, payload: "uptime", speakOutput: true),
+        ]
+        #expect(VoiceMacro.match("帮我开始开发。", in: macros)?.name == "工作模式")
+        #expect(VoiceMacro.match("进入工作模式", in: macros)?.name == "工作模式")
+        #expect(VoiceMacro.match("打开微信", in: macros) == nil)
+
+        // QuickEdit matching
+        #expect(QuickEdit.match("帮我润色一下选中的文字") == QuickEdit(source: .selection, output: .replace, instruction: "帮我润色一下选中的文字"))
+        #expect(QuickEdit.match("把这段文字翻译成英文，念给我听") == QuickEdit(source: .selection, output: .speak, instruction: "把这段文字翻译成英文，念给我听"))
+        #expect(QuickEdit.match("总结一下剪贴板内容") == QuickEdit(source: .clipboard, output: .speak, instruction: "总结一下剪贴板内容"))
+        #expect(QuickEdit.match("把剪贴板翻译成英文") == QuickEdit(source: .clipboard, output: .copyAndSpeak, instruction: "把剪贴板翻译成英文"))
+        #expect(QuickEdit.match("打开微信看看张伟说了什么") == nil)
+
+        // BackgroundQuery matching
+        #expect(BackgroundQuery.match("用 Grok 查一下今天英伟达新闻") == BackgroundQuery(backend: "grok", displayName: "Grok", prompt: "今天英伟达新闻"))
+        #expect(BackgroundQuery.match("后台问 Claude 这个报错什么意思") == BackgroundQuery(backend: "claude", displayName: "Claude", prompt: "这个报错什么意思"))
+        #expect(BackgroundQuery.match("让 Antigravity 后台总结今天提交") == BackgroundQuery(backend: "agy", displayName: "Antigravity", prompt: "总结今天提交"))
+        #expect(BackgroundQuery.match("让 Grok 继续") == nil)
+
+        // Custom privacy blacklist in Gate
+        defer { Gate.customHiddenBundles = [] }
+        Gate.customHiddenBundles = ["com.example.broker"]
+        #expect(Gate.isHidden("com.example.broker"))
+        guard case .deny = Gate.check(.click(item("按钮", "买入")), bundleID: "com.example.broker") else {
+            Issue.record("custom blocked app was not denied"); return
+        }
+
+        // GatewayProfile & MetricEntry Codable round-trip
+        let profile = GatewayProfile(name: "Test", apiBaseURL: "http://127.0.0.1:8000/v1", fastModels: ["m1"], slowModel: "m2", visionModel: "m3", thinkingMode: .disableThinking, keepWarm: false, offlineOnly: false)
+        let decodedProfile = try JSONDecoder().decode(GatewayProfile.self, from: JSONEncoder().encode(profile))
+        #expect(decodedProfile == profile)
+        #expect(HotkeyMode.pttRightOption.isPushToTalk && !HotkeyMode.qSpace.isPushToTalk)
+    }
+}

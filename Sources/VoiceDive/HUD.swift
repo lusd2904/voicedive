@@ -7,6 +7,7 @@ struct HUD: View {
     @ObservedObject var agent: Agent
     @ObservedObject var place: Place
     let start: () -> Void, setUp: () -> Void
+    var openSettings: () -> Void = {}
     @State private var typed = ""
     @FocusState private var field: Bool
 
@@ -29,11 +30,16 @@ struct HUD: View {
     }
 
     private var strip: some View {
-        HStack(spacing: 9) {
+        let caps = Hotkey.currentMode.keyCaps
+        return HStack(spacing: 9) {
             Wave(motion: .still).frame(width: 19, height: 20)
-            HStack(spacing: 4) { Key(name: "Q"); Key(name: L("空格", "Space")); Text(L("说话", "Talk")).font(.system(size: 13)).foregroundStyle(.secondary).padding(.leading, 2) }
+            HStack(spacing: 4) {
+                ForEach(caps, id: \.self) { Key(name: $0) }
+                Text(L("说话", "Talk")).font(.system(size: 13)).foregroundStyle(.secondary).padding(.leading, 2)
+            }
             if agent.used.sessions > 0 { Text(agent.used.tokens > 0 ? "\(agent.used.clock) · \(agent.used.money)" : agent.used.clock).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).help(L("上次会话：", "Last session: ") + agent.used.text) }
             if agent.silent { loudspeaker }
+            Button(action: openSettings) { Image(systemName: "gearshape") }.buttonStyle(Dot()).help(L("模型与连接设置", "Model & Connection Settings"))
             Button(action: start) { Image(systemName: "play.fill").font(.system(size: 11)) }.buttonStyle(Dot(tint: Look.blue)).help(L("开始", "Start"))
         }.padding(.leading, 14).padding(.trailing, 8).frame(height: 44)
     }
@@ -50,6 +56,7 @@ struct HUD: View {
                         if busy { Button { agent.halt(); agent.reply = L("停了", "Stopped") } label: { Image(systemName: "stop.fill") }.buttonStyle(Dot(tint: Look.blue)).help(L("停止", "Stop")) }
                         else { Button { place.typing.toggle(); field = place.typing } label: { Image(systemName: "keyboard") }.buttonStyle(Dot(tint: place.typing ? Look.blue : nil)).help(L("打字", "Type")) }
                         if agent.silent { loudspeaker }
+                        Button(action: openSettings) { Image(systemName: "gearshape") }.buttonStyle(Dot()).help(L("模型与连接设置", "Model & Connection Settings"))
                         Button { agent.muted.toggle() } label: { Image(systemName: agent.muted ? "mic.slash.fill" : "mic.fill") }.buttonStyle(Dot(tint: agent.muted ? .red : nil)).help(agent.muted ? L("恢复收音", "Unmute") : L("静音", "Mute"))
                         Button { agent.end() } label: { Image(systemName: "xmark") }.buttonStyle(Dot()).help(L("结束会话", "End session"))
                     }
@@ -61,11 +68,11 @@ struct HUD: View {
                 }.padding(.leading, 37).padding(.trailing, 8).padding(.bottom, 2)
             }
             TimelineView(.periodic(from: .now, by: 1)) { _ in Text(agent.usedNow.text).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing).padding(.trailing, 8).padding(.top, -4).help(L("这次会话的时长、token 和花费。合计在菜单栏图标的“用量统计”里", "Time, tokens and money of this session. Totals are under Statistics in the menu bar icon")) }
-            if !agent.missing.isEmpty || agent.keyless {
+            if !agent.missing.isEmpty || (agent.keyless && !agent.brain.offlineOnly) {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
                     Text(agent.missing.isEmpty ? L("还没连接模型，只听得懂固定口令", "No model connected, so only fixed phrases work") : L("还差权限：", "Still needs: ") + agent.missing.map(\.pane).joined(separator: L("、", ", "))).font(.system(size: 12)); Spacer(minLength: 0)
-                    Button(agent.missing.isEmpty ? L("去连接", "Connect") : L("去打开", "Turn on"), action: setUp).buttonStyle(Chip(strong: true))
+                    Button(agent.missing.isEmpty ? L("去连接", "Connect") : L("去打开", "Turn on"), action: agent.missing.isEmpty ? openSettings : setUp).buttonStyle(Chip(strong: true))
                 }
             }
             if place.typing || agent.deaf {

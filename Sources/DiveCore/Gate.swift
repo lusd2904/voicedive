@@ -9,6 +9,17 @@ public enum Gate {
         "com.apple.keychainaccess", "com.dashlane.dashlanephonefinal", "com.lastpass.LastPass", "org.keepassxc.keepassxc",
         "in.sinew.Enpass-Desktop", "com.apple.SecurityAgent", "com.apple.LocalAuthentication.UIAgent",
     ]
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var _customHiddenBundles: Set<String> = []
+    /// User-configured additional apps excluded from screen capture, OCR, and UI control.
+    public static var customHiddenBundles: Set<String> {
+        get { lock.withLock { _customHiddenBundles } }
+        set { lock.withLock { _customHiddenBundles = newValue } }
+    }
+    public static func isHidden(_ bundleID: String) -> Bool {
+        guard !bundleID.isEmpty else { return false }
+        return hiddenBundles.contains(bundleID) || lock.withLock { _customHiddenBundles.contains(bundleID) }
+    }
     static let terminals: Set<String> = [
         "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm",
     ]
@@ -50,8 +61,8 @@ public enum Gate {
 
     /// `userSaidIt` is true for fixed phrases the user spoke word for word.
     public static func check(_ a: Action, bundleID: String, justTyped: Bool = false, userSaidIt: Bool = false, focusSecure: Bool = false, modelRisk: Double = 0) -> Verdict {
-        if hiddenBundles.contains(bundleID) {
-            switch a { case .openApp, .focusWindow, .volume, .appearance: break; default: return .deny(L("这是密码或系统授权窗口，我不操作", "This is a password or system permission window. I leave those alone")) }
+        if isHidden(bundleID) {
+            switch a { case .openApp, .focusWindow, .volume, .appearance: break; default: return .deny(L("这是隐私保护或系统授权窗口，我不操作", "This is a protected or system permission window. I leave those alone")) }
         }
         switch a {
         case .click(let i):
